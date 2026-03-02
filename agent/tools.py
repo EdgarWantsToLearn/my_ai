@@ -5,27 +5,61 @@ Add new tools here as the AI grows.
 
 Security model
 --------------
-- read_file  : sandboxed to PROJECT_ROOT — cannot escape the my_ai/ folder
-- run_code   : always asks human (y/n) before executing — human-in-the-loop
-- list_files : sandboxed to PROJECT_ROOT (same as read_file)
+All autonomous tool calls MUST go through SecurityManager.call().
+Direct calls to tool functions are for testing only.
+
+  SecurityManager.call(tool_name, **kwargs)
+      │
+      ├─ 1. Unknown tool?        → rejected immediately
+      ├─ 2. Path argument?       → _safe_path() pre-flight before any logic runs
+      ├─ 3. DANGEROUS tool?      → human y/n prompt, abort if denied
+      └─ 4. Execute tool function
+
+Tool classification
+-------------------
+  SAFE      list_files, read_file   — sandboxed, read-only; run automatically
+  DANGEROUS run_code                — executes arbitrary code; always needs approval
+
+Large output protection
+-----------------------
+  run_code / read_file outputs > 2,000 chars are trimmed to:
+  first 500 chars + [... N lines truncated ...] + last 500 chars
 """
 
 import subprocess
 import os
 
+# ── Large output protection ────────────────────────────────────────────────────
+
+_TRUNCATE_THRESHOLD = 2_000
+_TRUNCATE_HEAD      =   500
+_TRUNCATE_TAIL      =   500
+
+
+def _truncate_output(text: str) -> str:
+    """
+    Return text unchanged if under threshold.
+    Otherwise: head + '[... N lines truncated ...]' + tail.
+    """
+    if len(text) <= _TRUNCATE_THRESHOLD:
+        return text
+    head   = text[:_TRUNCATE_HEAD]
+    tail   = text[-_TRUNCATE_TAIL:]
+    middle = text[_TRUNCATE_HEAD : len(text) - _TRUNCATE_TAIL]
+    return f"{head}\n[... {middle.count(chr(10))} lines truncated ...]\n{tail}"
+
+
 # ── Sandbox root ───────────────────────────────────────────────────────────────
-# All file-access tools are locked to this directory and its children.
+
 PROJECT_ROOT = os.path.realpath(
     os.path.join(os.path.dirname(__file__), "..")  # agent/ -> my_ai/
 )
 
 
-# ── Sandbox helper ─────────────────────────────────────────────────────────────
-
 def _safe_path(raw_path: str) -> str | None:
     """
-    Resolve the path and verify it is inside PROJECT_ROOT.
-    Returns the resolved absolute path if safe, None otherwise.
+    Resolve the path (following symlinks and .. components) and confirm it sits
+    inside PROJECT_ROOT.  Returns the resolved absolute path or None.
     """
     resolved = os.path.realpath(os.path.abspath(raw_path))
     if resolved.startswith(PROJECT_ROOT + os.sep) or resolved == PROJECT_ROOT:
@@ -33,42 +67,19 @@ def _safe_path(raw_path: str) -> str | None:
     return None
 
 
-# ── Human-in-the-loop confirmation ────────────────────────────────────────────
-
-def _confirm_execution(code: str, language: str) -> bool:
-    """
-    Print the code to be executed and ask the user for explicit approval.
-    Returns True only if the user types 'y' or 'yes'.
-    """
-    separator = "─" * 60
-    print(f"\n[TOOL] run_code wants to execute the following {language} code:")
-    print(separator)
-    print(code)
-    print(separator)
-    try:
-        answer = input("Allow execution? [y/N]: ").strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        print("\n[TOOL] Execution cancelled.")
-        return False
-    return answer in ("y", "yes")
-
-
-# ── Tools ──────────────────────────────────────────────────────────────────────
+# ── Tool functions ─────────────────────────────────────────────────────────────
+# These functions contain their own _safe_path / error checks as defense-in-depth.
+# In production the autonomous loop must call them through SecurityManager.call().
 
 def run_code(code: str, language: str = "python") -> dict:
     """
-    Execute a code snippet and return stdout/stderr.
+    Execute a Python snippet and return stdout/stderr.
 
-    Security layers:
-    1. Human-in-the-loop: user must approve before anything runs.
-    2. Timeout: hard-killed after 10 seconds.
-    3. Only Python is supported for now.
+    Security is enforced by SecurityManager (human approval + timeout).
+    Direct calls bypass the human-in-the-loop prompt — for testing only.
     """
     if language.lower() != "python":
         return {"success": False, "output": f"Language '{language}' not yet supported."}
-
-    if not _confirm_execution(code, language):
-        return {"success": False, "output": "Execution denied by user."}
 
     try:
         result = subprocess.run(
@@ -77,9 +88,10 @@ def run_code(code: str, language: str = "python") -> dict:
             text=True,
             timeout=10,
         )
+        raw_output = result.stdout or result.stderr
         return {
             "success": result.returncode == 0,
-            "output": result.stdout or result.stderr,
+            "output": _truncate_output(raw_output),
         }
     except subprocess.TimeoutExpired:
         return {"success": False, "output": "Execution timed out (10s limit). The process was killed."}
@@ -89,10 +101,7 @@ def run_code(code: str, language: str = "python") -> dict:
 
 def read_file(path: str) -> dict:
     """
-    Read a local file and return its content.
-
-    Security layer: path must resolve to inside PROJECT_ROOT (my_ai/).
-    Symlinks, .. traversal, and absolute paths outside the project are blocked.
+    Read a local file and return its content (sandboxed to PROJECT_ROOT).
     """
     safe = _safe_path(path)
     if safe is None:
@@ -103,11 +112,10 @@ def read_file(path: str) -> dict:
                 f"Only paths inside '{PROJECT_ROOT}' are allowed."
             ),
         }
-
     try:
         with open(safe, "r", encoding="utf-8") as f:
             content = f.read()
-        return {"success": True, "content": content}
+        return {"success": True, "content": _truncate_output(content)}
     except FileNotFoundError:
         return {"success": False, "content": f"File not found: {safe}"}
     except Exception as e:
@@ -116,9 +124,7 @@ def read_file(path: str) -> dict:
 
 def list_files(directory: str = ".") -> dict:
     """
-    List files in a directory.
-
-    Security layer: directory must resolve to inside PROJECT_ROOT (my_ai/).
+    List files in a directory (sandboxed to PROJECT_ROOT).
     """
     safe = _safe_path(directory)
     if safe is None:
@@ -130,22 +136,156 @@ def list_files(directory: str = ".") -> dict:
                 f"Only paths inside '{PROJECT_ROOT}' are allowed."
             ),
         }
-
     try:
-        files = []
-        for entry in os.scandir(safe):
-            files.append({
-                "name": entry.name,
-                "type": "dir" if entry.is_dir() else "file",
-            })
+        files = [
+            {"name": e.name, "type": "dir" if e.is_dir() else "file"}
+            for e in os.scandir(safe)
+        ]
         return {"success": True, "files": files}
     except Exception as e:
         return {"success": False, "files": [], "error": str(e)}
 
 
-# Registry: maps tool names to functions (used later for autonomous tool calling)
+# ── SecurityManager ────────────────────────────────────────────────────────────
+
+class SecurityManager:
+    """
+    Single gateway for all autonomous tool calls.
+
+    Usage
+    -----
+        result = security.call("list_files", directory="data/knowledge")
+        result = security.call("run_code", code="print(1+1)")
+        result = security.call("read_file", path="config.py")
+
+    Execution flow for every call()
+    ────────────────────────────────
+    1. Unknown tool name    → reject, return error dict
+    2. Path argument found  → _safe_path() pre-flight; reject if outside PROJECT_ROOT
+    3. DANGEROUS tool       → print args, ask user y/n; abort if denied
+    4. Execute tool fn      → return its result dict
+
+    Classification
+    ──────────────
+    SAFE      — auto-run, no prompt
+    DANGEROUS — human approval required every time, no exceptions
+    """
+
+    # Auto-run without asking the user.
+    SAFE: frozenset[str] = frozenset({"list_files", "read_file"})
+
+    # Must receive explicit y/yes before executing.
+    DANGEROUS: frozenset[str] = frozenset({"run_code"})
+
+    # Which kwargs carry file-system paths (pre-flight sandbox check).
+    _PATH_ARGS: dict[str, list[str]] = {
+        "read_file":  ["path"],
+        "list_files": ["directory"],
+    }
+
+    def __init__(self):
+        self._registry: dict[str, object] = {
+            "run_code":   run_code,
+            "read_file":  read_file,
+            "list_files": list_files,
+        }
+
+    # ── Public API ─────────────────────────────────────────────────────────────
+
+    def call(self, tool_name: str, **kwargs) -> dict:
+        """
+        Execute tool_name(**kwargs) after passing all security gates.
+        Always returns a dict (never raises).
+        """
+        # Gate 1 — unknown tool
+        if tool_name not in self._registry:
+            return {
+                "success": False,
+                "error": f"Unknown tool '{tool_name}'. Available: {sorted(self._registry)}",
+            }
+
+        # Gate 2 — pre-flight path sandbox check (runs before any tool logic)
+        path_error = self._check_paths(tool_name, kwargs)
+        if path_error:
+            return {"success": False, "error": path_error}
+
+        # Gate 3 — human-in-the-loop for dangerous tools
+        if tool_name in self.DANGEROUS:
+            if not self._confirm(tool_name, kwargs):
+                return {"success": False, "error": "Execution denied by user."}
+
+        # Gate 4 — execute
+        try:
+            return self._registry[tool_name](**kwargs)
+        except Exception as e:
+            return {"success": False, "error": f"Tool raised an unexpected error: {e}"}
+
+    # ── Internal helpers ───────────────────────────────────────────────────────
+
+    def _check_paths(self, tool_name: str, kwargs: dict) -> str | None:
+        """
+        Run _safe_path() on every declared path argument before the tool runs.
+        Returns an error string if any path escapes PROJECT_ROOT, else None.
+        This catches hallucinated paths even if the tool's own check is absent.
+        """
+        for arg_name in self._PATH_ARGS.get(tool_name, []):
+            raw = kwargs.get(arg_name)
+            if raw is not None and _safe_path(str(raw)) is None:
+                return (
+                    f"Access denied: '{raw}' is outside the project directory. "
+                    f"Only paths inside '{PROJECT_ROOT}' are allowed."
+                )
+        return None
+
+    def _confirm(self, tool_name: str, kwargs: dict) -> bool:
+        """
+        Print the tool name and its arguments, then ask for y/n approval.
+        For run_code, the code block is displayed verbatim for easy review.
+        """
+        separator = "─" * 60
+        print(f"\n[SecurityManager] DANGEROUS tool requested: '{tool_name}'")
+        print(separator)
+
+        if tool_name == "run_code":
+            lang = kwargs.get("language", "python")
+            code = kwargs.get("code", "")
+            print(f"Language : {lang}")
+            print(code)
+        else:
+            for key, val in kwargs.items():
+                preview = str(val)
+                if len(preview) > 300:
+                    preview = preview[:300] + "…"
+                print(f"  {key} = {preview}")
+
+        print(separator)
+        try:
+            answer = input("Allow execution? [y/N]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\n[SecurityManager] Cancelled.")
+            return False
+        return answer in ("y", "yes")
+
+    def register(self, name: str, fn: object, dangerous: bool = True):
+        """
+        Register a new tool at runtime.
+        Pass dangerous=False only for read-only, sandboxed tools.
+        """
+        self._registry[name] = fn
+        if dangerous:
+            self.DANGEROUS = self.DANGEROUS | {name}
+        else:
+            self.SAFE = self.SAFE | {name}
+
+
+# ── Module-level singletons ────────────────────────────────────────────────────
+
+# Use `security.call(...)` in the autonomous loop.
+security = SecurityManager()
+
+# Legacy registry kept for backward compatibility and direct testing.
 TOOLS = {
-    "run_code": run_code,
-    "read_file": read_file,
+    "run_code":   run_code,
+    "read_file":  read_file,
     "list_files": list_files,
 }

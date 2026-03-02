@@ -68,6 +68,35 @@ def read_url(url: str) -> tuple[str, str]:
     return text, title
 
 
+# ── Chunk-level deduplication ──────────────────────────────────────────────────
+
+def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int, int]:
+    """
+    Store each chunk only if its MD5 hash is not already in ChromaDB.
+    Returns (added, skipped) counts.
+    """
+    added = skipped = 0
+    for i, chunk in enumerate(chunks):
+        chunk_hash = _md5(chunk)
+        if memory.is_chunk_known(chunk_hash):
+            skipped += 1
+        else:
+            memory.add_chunk(chunk, source=source, chunk_index=i, chunk_hash=chunk_hash)
+            added += 1
+    return added, skipped
+
+
+def _report(label: str, added: int, skipped: int):
+    """Print a consistent status line after ingestion."""
+    total = added + skipped
+    if added == 0:
+        console.print(f"[yellow]DUP[/yellow]  {label} (all {total} chunks already known)")
+    elif skipped > 0:
+        console.print(f"[green]OK[/green]   {label} — {added} new, {skipped} unchanged chunks")
+    else:
+        console.print(f"[green]OK[/green]   {label} — {added} chunks stored")
+
+
 # ── Ingest functions ───────────────────────────────────────────────────────────
 
 def ingest_file(path: str, memory: Memory):
@@ -87,13 +116,9 @@ def ingest_file(path: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
             return
 
-        content_hash = _md5(text)
-        if memory.is_document_known(content_hash):
-            console.print(f"[yellow]DUP[/yellow]  {name} (already in knowledge base, skipping)")
-            return
-
-        n = memory.add_document(text, source=name, content_hash=content_hash)
-        console.print(f"[green]OK[/green]   {name} - {n} chunks stored")
+        chunks = memory.chunk_text(text)
+        added, skipped = _ingest_chunks(chunks, source=name, memory=memory)
+        _report(name, added, skipped)
 
     except Exception as e:
         console.print(f"[red]ERR[/red]  {name}: {e}")
@@ -107,13 +132,9 @@ def ingest_url(url: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {url} (empty content)")
             return
 
-        content_hash = _md5(text)
-        if memory.is_document_known(content_hash):
-            console.print(f"[yellow]DUP[/yellow]  {title} (already in knowledge base, skipping)")
-            return
-
-        n = memory.add_document(text, source=title, content_hash=content_hash)
-        console.print(f"[green]OK[/green]   {title} - {n} chunks stored")
+        chunks = memory.chunk_text(text)
+        added, skipped = _ingest_chunks(chunks, source=title, memory=memory)
+        _report(title, added, skipped)
 
     except requests.exceptions.ConnectionError:
         console.print(f"[red]ERR[/red]  Cannot connect to {url}")

@@ -31,15 +31,44 @@ class Memory:
             embedding_function=self.ef,
         )
 
+        # Tracks the ChromaDB ID of the most recently saved exchange so that
+        # boost_last_exchange() can update its utility_score without a search.
+        self._last_exchange_id: str = ""
+
     # ── Conversations ──────────────────────────────────────────────────────────
 
     def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default"):
-        """Save a question + answer pair to long-term memory."""
+        """Save a question + answer pair to long-term memory with utility_score=1."""
         doc = f"User: {user_msg}\nAssistant: {ai_msg}"
+        entry_id = str(uuid.uuid4())
         self.conversations.add(
             documents=[doc],
-            ids=[str(uuid.uuid4())],
-            metadatas=[{"session": session_id, "timestamp": datetime.now().isoformat()}],
+            ids=[entry_id],
+            metadatas=[{
+                "session": session_id,
+                "timestamp": datetime.now().isoformat(),
+                "utility_score": 1,
+            }],
+        )
+        self._last_exchange_id = entry_id
+
+    def boost_last_exchange(self):
+        """
+        Set utility_score=5 on the most recently saved exchange.
+        Called when the user confirms an answer was correct (Enter in feedback loop).
+        ChromaDB update replaces metadata entirely, so we fetch first to preserve
+        existing fields (session, timestamp) before writing back.
+        """
+        if not self._last_exchange_id:
+            return
+        result = self.conversations.get(ids=[self._last_exchange_id])
+        if not result["ids"]:
+            return
+        meta = result["metadatas"][0]
+        meta["utility_score"] = 5
+        self.conversations.update(
+            ids=[self._last_exchange_id],
+            metadatas=[meta],
         )
 
     def search_conversations(self, query: str, n: int = 3) -> list[str]:
@@ -59,7 +88,8 @@ class Memory:
             results["distances"][0],
             results["metadatas"][0],
             n=n,
-            recency_weight=0.35,
+            recency_weight=0.25,   # reduced to make room for utility
+            utility_weight=0.20,   # validated answers rise above trivial chatter
         )
 
     # ── Knowledge base ─────────────────────────────────────────────────────────
@@ -87,6 +117,25 @@ class Memory:
             return False
         results = self.knowledge.get(where={"content_hash": content_hash})
         return len(results["ids"]) > 0
+
+    def chunk_text(self, text: str, chunk_size: int = 500) -> list[str]:
+        """Split text into overlapping chunks. Public wrapper used by ingest.py."""
+        return _split_text(text, chunk_size)
+
+    def is_chunk_known(self, chunk_hash: str) -> bool:
+        """Return True if a chunk with this MD5 hash is already in the knowledge base."""
+        if not chunk_hash or self.knowledge.count() == 0:
+            return False
+        results = self.knowledge.get(where={"content_hash": chunk_hash})
+        return len(results["ids"]) > 0
+
+    def add_chunk(self, text: str, source: str, chunk_index: int, chunk_hash: str):
+        """Add a single pre-hashed chunk to the knowledge base."""
+        self.knowledge.add(
+            documents=[text],
+            ids=[str(uuid.uuid4())],
+            metadatas=[{"source": source, "chunk": chunk_index, "content_hash": chunk_hash}],
+        )
 
     def search_knowledge(self, query: str, n: int = 3) -> list[str]:
         count = self.knowledge.count()
@@ -183,18 +232,24 @@ def _rerank_by_recency(
     metadatas: list[dict],
     n: int,
     recency_weight: float = 0.3,
+    utility_weight: float = 0.0,
 ) -> list[str]:
     """
-    Re-rank ChromaDB results by blending semantic similarity with recency.
+    Re-rank ChromaDB results by blending three signals.
 
     Scoring
     -------
-    similarity_score  = 1 / (1 + L2_distance)   → 0..1, higher = better match
-    recency_score     = normalised timestamp      → 0..1, 1 = most recent
-    final_score       = (1 - recency_weight) * similarity + recency_weight * recency
+    similarity_score  = 1 / (1 + L2_distance)    → 0..1, higher = better match
+    recency_score     = normalised timestamp       → 0..1, 1 = most recent
+    utility_score     = (raw_score - 1) / 4       → 0..1, 1 = user-validated (score 5)
 
-    Missing timestamps receive a neutral score of 0.5 so they are not
-    unfairly penalised (knowledge chunks often have no timestamp).
+    final_score = sim_weight * similarity
+                + recency_weight * recency
+                + utility_weight * utility
+    where sim_weight = 1 - recency_weight - utility_weight
+
+    Missing timestamps → neutral 0.5 (not penalised).
+    Missing utility_score → 0.0 (unvalidated; no boost, no penalty beyond baseline).
     """
     if not documents:
         return []
@@ -229,10 +284,17 @@ def _rerank_by_recency(
         else:
             rec_scores.append((t - t_min) / t_range)
 
+    # ── Utility scores (1→0.0, 5→1.0) ─────────────────────────────────────────
+    util_scores: list[float] = []
+    for meta in metadatas:
+        raw = meta.get("utility_score", 1) if isinstance(meta, dict) else 1
+        util_scores.append((raw - 1) / 4.0)
+
     # ── Blend and sort ─────────────────────────────────────────────────────────
+    sim_weight = 1.0 - recency_weight - utility_weight
     combined = [
-        (1.0 - recency_weight) * sim + recency_weight * rec
-        for sim, rec in zip(sim_scores, rec_scores)
+        sim_weight * sim + recency_weight * rec + utility_weight * util
+        for sim, rec, util in zip(sim_scores, rec_scores, util_scores)
     ]
 
     ranked = sorted(zip(combined, documents), key=lambda x: x[0], reverse=True)

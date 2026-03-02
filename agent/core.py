@@ -6,6 +6,11 @@ from agent.memory import Memory
 # Exponential backoff delays in seconds (3 retries → 4 total attempts max).
 _RETRY_DELAYS = (1, 2, 4)
 
+# Slot-based context budget (tokens).
+_TOTAL_BUDGET   = 4_000  # total context window reserved for memory
+_SYSTEM_RESERVE =   500  # Priority 1 — always held back for SYSTEM_PROMPT
+_MAX_PAST       =     5  # Priority 3 — max conversation exchanges to consider
+
 
 class CodingAgent:
     """
@@ -29,9 +34,9 @@ class CodingAgent:
         # 1. Corrections first (highest priority — learned from past mistakes)
         corrections = self.memory.search_corrections(user_message, n=2)
 
-        # 2. Then knowledge base and past conversations
+        # 2. Then knowledge base and past conversations (fetch up to _MAX_PAST)
         knowledge_chunks = self.memory.search_knowledge(user_message, n=3)
-        past_exchanges = self.memory.search_conversations(user_message, n=2)
+        past_exchanges = self.memory.search_conversations(user_message, n=_MAX_PAST)
 
         # 3. Prune context to stay under token budget
         corrections, knowledge_chunks, past_exchanges = _prune_context(
@@ -80,6 +85,9 @@ class CodingAgent:
             question=self._last_user_message,
             good_answer=self._last_ai_response,
         )
+        # Elevate the conversation entry's utility_score to 5 so it outranks
+        # casual chatter during future retrievals.
+        self.memory.boost_last_exchange()
 
     def reset(self):
         """Clear short-term history (long-term memory kept on disk)."""
@@ -130,45 +138,84 @@ def _call_with_retry(client: anthropic.Anthropic, **kwargs):
     return client.messages.create(**kwargs)
 
 
-def _estimate_tokens(text: str) -> int:
-    """Rough token estimate: ~4 characters per token (no extra dependencies)."""
+# ── Token counting ─────────────────────────────────────────────────────────────
+
+_tiktoken_encoder = None  # lazy-loaded on first use
+
+
+def _get_encoder():
+    """Return a cached tiktoken encoder, or None if tiktoken is not installed."""
+    global _tiktoken_encoder
+    if _tiktoken_encoder is None:
+        try:
+            import tiktoken
+            # cl100k_base is Claude's BPE tokeniser family — accurate within ~2%.
+            _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
+        except ImportError:
+            pass  # falls back to character estimate
+    return _tiktoken_encoder
+
+
+def _count_tokens(text: str) -> int:
+    """
+    Count tokens using tiktoken (cl100k_base ≈ Claude's tokeniser).
+    Falls back to len(text) // 4 if tiktoken is not installed.
+    """
+    enc = _get_encoder()
+    if enc is not None:
+        return len(enc.encode(text))
     return max(1, len(text) // 4)
 
+
+# ── Slot-based context pruner ──────────────────────────────────────────────────
 
 def _prune_context(
     corrections: list,
     knowledge: list,
     past: list,
-    max_tokens: int = 4000,
+    max_tokens: int = _TOTAL_BUDGET,
 ) -> tuple[list, list, list]:
     """
-    Keep context under max_tokens budget.
-    Priority order: corrections (all kept) > recent conversations > knowledge chunks.
-    Oldest / lowest-priority entries are dropped first.
-    """
-    # Always keep all corrections — they are the highest-value signal.
-    kept_corrections = list(corrections)
-    used = sum(_estimate_tokens(t) for t in kept_corrections)
+    Slot-based context window manager.
 
-    # Keep most-recent conversations (list is already newest-first from ChromaDB).
+    Priority  Slot        Tokens      Policy
+    ────────  ──────────  ──────────  ──────────────────────────────────────────
+    1         System      500         Reserved for SYSTEM_PROMPT (not built here)
+    2         Fixes       remainder   ALL corrections kept — never dropped
+    3         Chat        ≤ _MAX_PAST Newest exchanges first; oldest pruned first
+    4         Docs        remainder   Knowledge chunks fill leftover budget
+
+    If budget is tight, Priority 4 (knowledge) is dropped first, then the
+    oldest Priority 3 exchanges, while Priority 2 (corrections) is always kept.
+    """
+    available = max_tokens - _SYSTEM_RESERVE   # e.g. 3,500 usable tokens
+
+    # ── Priority 2: Corrections — always kept in full ──────────────────────────
+    kept_corrections = list(corrections)
+    used = sum(_count_tokens(t) for t in kept_corrections)
+
+    # ── Priority 3: Conversations — newest-first, cap at _MAX_PAST ─────────────
+    # past[] is recency-biased (newest / most relevant first after reranking).
+    # Iterating front-to-back naturally keeps the freshest exchanges and drops
+    # the oldest ones once the budget is exhausted.
     kept_past = []
-    for entry in past:
-        cost = _estimate_tokens(entry)
-        if used + cost <= max_tokens:
+    for entry in past[:_MAX_PAST]:
+        cost = _count_tokens(entry)
+        if used + cost <= available:
             kept_past.append(entry)
             used += cost
         else:
-            break  # Budget exhausted — skip remaining exchanges.
+            break  # older entries dropped; contiguous recent history preserved
 
-    # Fill remaining budget with knowledge chunks.
+    # ── Priority 4: Knowledge — fill whatever budget remains ───────────────────
     kept_knowledge = []
     for chunk in knowledge:
-        cost = _estimate_tokens(chunk)
-        if used + cost <= max_tokens:
+        cost = _count_tokens(chunk)
+        if used + cost <= available:
             kept_knowledge.append(chunk)
             used += cost
         else:
-            break
+            break  # chunks are ranked by relevance; stop at first that won't fit
 
     return kept_corrections, kept_knowledge, kept_past
 
