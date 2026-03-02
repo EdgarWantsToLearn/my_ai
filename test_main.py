@@ -26,17 +26,19 @@ MOCK_RESPONSES = [
      "You're welcome! Let me know if you need anything else."),
     ("good morning|good evening|good afternoon|good night|bonsoir|bonjour",
      "Hey! Ready to code? What are we working on today?"),
-    ("okay|ok|got it|understood|alright|cool|nice|great",
+    (r"\bok\b|okay|got it|understood|alright|cool|nice|great",
      "Got it. What's next?"),
     ("bye|goodbye|see you|ciao|au revoir",
      "Goodbye! Your progress has been saved to memory. See you next time."),
-    ("yes|yeah|yep|yup|oui",
+    (r"\byes\b|yeah|yep|yup|oui",
      "Great, let's do it. What do you need?"),
-    ("no|nope|non",
+    (r"\bno\b|nope|\bnon\b",
      "No problem. What would you like to do instead?"),
 
-    # ── Coding topics ────────────────────────────────────────────────────────
+    # ── Coding topics (more specific patterns first) ──────────────────────────
     ("hello|hi|hey|bonjour",     "Hello! I'm your coding AI in mock mode. Ask me anything!"),
+    ("python.*(list|array)|list.*(python)",
+     "```python\nmy_list = [1, 2, 3]\nmy_list.append(4)\nmy_list.reverse()\nsorted_list = sorted(my_list)\n```"),
     ("python",                   "```python\ndef greet(name):\n    return f'Hello, {name}!'\n```\nPython is great for AI and automation."),
     ("javascript|js",            "```javascript\nconst greet = (name) => `Hello, ${name}!`;\nconsole.log(greet('World'));\n```"),
     ("bug|error|fix|debug",      "To debug: check the error message, isolate the failing line, add print statements, then fix the root cause."),

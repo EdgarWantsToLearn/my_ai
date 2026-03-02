@@ -11,6 +11,7 @@ Usage:
 import sys
 import os
 import re
+import hashlib
 import requests
 from pypdf import PdfReader
 from bs4 import BeautifulSoup
@@ -18,6 +19,13 @@ from agent.memory import Memory
 from rich.console import Console
 
 console = Console(highlight=False)
+
+
+# ── Deduplication ──────────────────────────────────────────────────────────────
+
+def _md5(text: str) -> str:
+    """Return the MD5 hex digest of the raw content string."""
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
 # ── Readers ────────────────────────────────────────────────────────────────────
@@ -79,11 +87,16 @@ def ingest_file(path: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
             return
 
-        n = memory.add_document(text, source=name)
-        console.print(f"[green]OK[/green] {name} - {n} chunks stored")
+        content_hash = _md5(text)
+        if memory.is_document_known(content_hash):
+            console.print(f"[yellow]DUP[/yellow]  {name} (already in knowledge base, skipping)")
+            return
+
+        n = memory.add_document(text, source=name, content_hash=content_hash)
+        console.print(f"[green]OK[/green]   {name} - {n} chunks stored")
 
     except Exception as e:
-        console.print(f"[red]ERR[/red] {name}: {e}")
+        console.print(f"[red]ERR[/red]  {name}: {e}")
 
 
 def ingest_url(url: str, memory: Memory):
@@ -94,15 +107,20 @@ def ingest_url(url: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {url} (empty content)")
             return
 
-        n = memory.add_document(text, source=title)
-        console.print(f"[green]OK[/green] {title} - {n} chunks stored")
+        content_hash = _md5(text)
+        if memory.is_document_known(content_hash):
+            console.print(f"[yellow]DUP[/yellow]  {title} (already in knowledge base, skipping)")
+            return
+
+        n = memory.add_document(text, source=title, content_hash=content_hash)
+        console.print(f"[green]OK[/green]   {title} - {n} chunks stored")
 
     except requests.exceptions.ConnectionError:
-        console.print(f"[red]ERR[/red] Cannot connect to {url}")
+        console.print(f"[red]ERR[/red]  Cannot connect to {url}")
     except requests.exceptions.HTTPError as e:
-        console.print(f"[red]ERR[/red] HTTP error {e}")
+        console.print(f"[red]ERR[/red]  HTTP error {e}")
     except Exception as e:
-        console.print(f"[red]ERR[/red] {url}: {e}")
+        console.print(f"[red]ERR[/red]  {url}: {e}")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────

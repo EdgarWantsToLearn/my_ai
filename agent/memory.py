@@ -46,34 +46,68 @@ class Memory:
         count = self.conversations.count()
         if count == 0:
             return []
+        fetch = min(20, count)
         results = self.conversations.query(
             query_texts=[query],
-            n_results=min(n, count),
+            n_results=fetch,
+            include=["documents", "distances", "metadatas"],
         )
-        return results["documents"][0] if results["documents"] else []
+        if not results["documents"]:
+            return []
+        return _rerank_by_recency(
+            results["documents"][0],
+            results["distances"][0],
+            results["metadatas"][0],
+            n=n,
+            recency_weight=0.35,
+        )
 
     # ── Knowledge base ─────────────────────────────────────────────────────────
 
-    def add_document(self, text: str, source: str = "manual", chunk_size: int = 500):
+    def add_document(
+        self,
+        text: str,
+        source: str = "manual",
+        chunk_size: int = 500,
+        content_hash: str = "",
+    ):
         """Add a document to the knowledge base, split into chunks."""
         chunks = _split_text(text, chunk_size)
         for i, chunk in enumerate(chunks):
             self.knowledge.add(
                 documents=[chunk],
                 ids=[str(uuid.uuid4())],
-                metadatas=[{"source": source, "chunk": i}],
+                metadatas=[{"source": source, "chunk": i, "content_hash": content_hash}],
             )
         return len(chunks)
+
+    def is_document_known(self, content_hash: str) -> bool:
+        """Return True if a document with this MD5 hash is already in the knowledge base."""
+        if not content_hash or self.knowledge.count() == 0:
+            return False
+        results = self.knowledge.get(where={"content_hash": content_hash})
+        return len(results["ids"]) > 0
 
     def search_knowledge(self, query: str, n: int = 3) -> list[str]:
         count = self.knowledge.count()
         if count == 0:
             return []
+        fetch = min(20, count)
         results = self.knowledge.query(
             query_texts=[query],
-            n_results=min(n, count),
+            n_results=fetch,
+            include=["documents", "distances", "metadatas"],
         )
-        return results["documents"][0] if results["documents"] else []
+        if not results["documents"]:
+            return []
+        # Lower recency weight: knowledge chunks often have no timestamp.
+        return _rerank_by_recency(
+            results["documents"][0],
+            results["distances"][0],
+            results["metadatas"][0],
+            n=n,
+            recency_weight=0.15,
+        )
 
     # ── Corrections (auto-learning) ────────────────────────────────────────────
 
@@ -102,11 +136,22 @@ class Memory:
         count = self.corrections.count()
         if count == 0:
             return []
+        fetch = min(20, count)
         results = self.corrections.query(
             query_texts=[query],
-            n_results=min(n, count),
+            n_results=fetch,
+            include=["documents", "distances", "metadatas"],
         )
-        return results["documents"][0] if results["documents"] else []
+        if not results["documents"]:
+            return []
+        # High recency weight: the latest correction is the most authoritative.
+        return _rerank_by_recency(
+            results["documents"][0],
+            results["distances"][0],
+            results["metadatas"][0],
+            n=n,
+            recency_weight=0.35,
+        )
 
     def save_positive_feedback(self, question: str, good_answer: str):
         """
@@ -131,6 +176,68 @@ class Memory:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _rerank_by_recency(
+    documents: list[str],
+    distances: list[float],
+    metadatas: list[dict],
+    n: int,
+    recency_weight: float = 0.3,
+) -> list[str]:
+    """
+    Re-rank ChromaDB results by blending semantic similarity with recency.
+
+    Scoring
+    -------
+    similarity_score  = 1 / (1 + L2_distance)   → 0..1, higher = better match
+    recency_score     = normalised timestamp      → 0..1, 1 = most recent
+    final_score       = (1 - recency_weight) * similarity + recency_weight * recency
+
+    Missing timestamps receive a neutral score of 0.5 so they are not
+    unfairly penalised (knowledge chunks often have no timestamp).
+    """
+    if not documents:
+        return []
+
+    # ── Similarity scores ──────────────────────────────────────────────────────
+    sim_scores = [1.0 / (1.0 + d) for d in distances]
+
+    # ── Parse timestamps from metadata ─────────────────────────────────────────
+    epoch_times: list[float | None] = []
+    for meta in metadatas:
+        ts_str = meta.get("timestamp", "") if isinstance(meta, dict) else ""
+        if ts_str:
+            try:
+                epoch_times.append(datetime.fromisoformat(ts_str).timestamp())
+            except ValueError:
+                epoch_times.append(None)
+        else:
+            epoch_times.append(None)
+
+    # Normalise timestamps to [0, 1] range across this result set.
+    known = [t for t in epoch_times if t is not None]
+    if len(known) >= 2:
+        t_min, t_max = min(known), max(known)
+        t_range = t_max - t_min
+    else:
+        t_min = t_max = t_range = None  # can't normalise with < 2 points
+
+    rec_scores: list[float] = []
+    for t in epoch_times:
+        if t is None or t_range is None or t_range == 0:
+            rec_scores.append(0.5)   # neutral — missing or single timestamp
+        else:
+            rec_scores.append((t - t_min) / t_range)
+
+    # ── Blend and sort ─────────────────────────────────────────────────────────
+    combined = [
+        (1.0 - recency_weight) * sim + recency_weight * rec
+        for sim, rec in zip(sim_scores, rec_scores)
+    ]
+
+    ranked = sorted(zip(combined, documents), key=lambda x: x[0], reverse=True)
+    return [doc for _, doc in ranked[:n]]
+
 
 def _split_text(text: str, chunk_size: int) -> list[str]:
     words = text.split()

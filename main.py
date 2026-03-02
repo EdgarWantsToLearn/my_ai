@@ -3,6 +3,7 @@ Entry point — run this to talk to your AI.
 Usage: python main.py
 """
 
+import anthropic
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -75,9 +76,16 @@ def main():
             console.print(Markdown(response))
             console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
             ask_feedback(agent)
+        except anthropic.AuthenticationError:
+            console.print("[bold red]Authentication failed.[/bold red] Check your ANTHROPIC_API_KEY in .env")
+        except anthropic.RateLimitError:
+            console.print("[bold red]Rate limit exhausted after all retries.[/bold red] Wait a moment and try again.")
+        except anthropic.InternalServerError as e:
+            console.print(f"[bold red]Anthropic server error ({e.status_code}) after all retries.[/bold red] Try again shortly.")
+        except anthropic.APIConnectionError:
+            console.print("[bold red]Connection failed after all retries.[/bold red] Check your internet connection.")
         except Exception as e:
-            console.print(f"[bold red]Error:[/bold red] {e}")
-            console.print("[dim]Check your API key in .env[/dim]")
+            console.print(f"[bold red]Unexpected error:[/bold red] {e}")
 
 
 if __name__ == "__main__":

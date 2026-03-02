@@ -1,6 +1,10 @@
+import time
 import anthropic
 from config import ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME
 from agent.memory import Memory
+
+# Exponential backoff delays in seconds (3 retries → 4 total attempts max).
+_RETRY_DELAYS = (1, 2, 4)
 
 
 class CodingAgent:
@@ -29,16 +33,22 @@ class CodingAgent:
         knowledge_chunks = self.memory.search_knowledge(user_message, n=3)
         past_exchanges = self.memory.search_conversations(user_message, n=2)
 
-        # 3. Build context block (corrections injected at top)
+        # 3. Prune context to stay under token budget
+        corrections, knowledge_chunks, past_exchanges = _prune_context(
+            corrections, knowledge_chunks, past_exchanges
+        )
+
+        # 4. Build context block (corrections injected at top)
         memory_context = _build_memory_context(corrections, knowledge_chunks, past_exchanges)
 
         enriched_message = user_message
         if memory_context:
             enriched_message = f"{memory_context}\n\n---\nUser question: {user_message}"
 
-        # 4. Call the API
+        # 5. Call the API (with automatic retry on transient errors)
         self.history.append({"role": "user", "content": enriched_message})
-        response = self.client.messages.create(
+        response = _call_with_retry(
+            self.client,
             model=MODEL,
             max_tokens=8096,
             system=SYSTEM_PROMPT,
@@ -46,11 +56,11 @@ class CodingAgent:
         )
         assistant_message = response.content[0].text
 
-        # 5. Store last exchange (for feedback loop)
+        # 6. Store last exchange (for feedback loop)
         self._last_user_message = user_message
         self._last_ai_response = assistant_message
 
-        # 6. Save to memory
+        # 7. Save to memory
         self.memory.save_exchange(user_message, assistant_message)
         self.history.append({"role": "assistant", "content": assistant_message})
 
@@ -83,6 +93,85 @@ class CodingAgent:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _call_with_retry(client: anthropic.Anthropic, **kwargs):
+    """
+    Call client.messages.create(**kwargs) with exponential backoff.
+
+    Retries on:
+      - 429 RateLimitError      — API quota temporarily exhausted
+      - 5xx InternalServerError — Anthropic server-side fault
+      - APIConnectionError      — network drop / timeout
+
+    Raises immediately (no retry) on:
+      - AuthenticationError     — bad API key, retrying won't help
+      - BadRequestError         — malformed payload, retrying won't help
+    """
+    _retryable = (
+        anthropic.RateLimitError,
+        anthropic.InternalServerError,
+        anthropic.APIConnectionError,
+    )
+
+    for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
+        try:
+            return client.messages.create(**kwargs)
+        except _retryable as exc:
+            if isinstance(exc, anthropic.RateLimitError):
+                label = "rate-limited (429)"
+            elif isinstance(exc, anthropic.InternalServerError):
+                label = f"server error ({exc.status_code})"
+            else:
+                label = "connection error"
+            print(f"[retry] Attempt {attempt} failed — {label}. Retrying in {delay}s…", flush=True)
+            time.sleep(delay)
+
+    # Final attempt — if this raises, the exception propagates to the caller.
+    return client.messages.create(**kwargs)
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate: ~4 characters per token (no extra dependencies)."""
+    return max(1, len(text) // 4)
+
+
+def _prune_context(
+    corrections: list,
+    knowledge: list,
+    past: list,
+    max_tokens: int = 4000,
+) -> tuple[list, list, list]:
+    """
+    Keep context under max_tokens budget.
+    Priority order: corrections (all kept) > recent conversations > knowledge chunks.
+    Oldest / lowest-priority entries are dropped first.
+    """
+    # Always keep all corrections — they are the highest-value signal.
+    kept_corrections = list(corrections)
+    used = sum(_estimate_tokens(t) for t in kept_corrections)
+
+    # Keep most-recent conversations (list is already newest-first from ChromaDB).
+    kept_past = []
+    for entry in past:
+        cost = _estimate_tokens(entry)
+        if used + cost <= max_tokens:
+            kept_past.append(entry)
+            used += cost
+        else:
+            break  # Budget exhausted — skip remaining exchanges.
+
+    # Fill remaining budget with knowledge chunks.
+    kept_knowledge = []
+    for chunk in knowledge:
+        cost = _estimate_tokens(chunk)
+        if used + cost <= max_tokens:
+            kept_knowledge.append(chunk)
+            used += cost
+        else:
+            break
+
+    return kept_corrections, kept_knowledge, kept_past
+
 
 def _build_memory_context(corrections: list, knowledge: list, past: list) -> str:
     parts = []
