@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \":*)",
+      "Bash(pip install -r requirements.txt)",
+      "Bash(node --version)",
+      "Bash(npm --version)",
+      "Bash(git --version)",
+      "Bash(npm install)",
+      "Bash(python -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(list\\(d.get\\(''scripts'',{}\\).keys\\(\\)\\)\\)\")",
+      "Bash(python ingest.py data/knowledge/)",
+      "Bash(pip install python-docx -q)",
+      "Bash(pip install pypdf requests beautifulsoup4 -q)",
+      "Bash(python ingest.py https://docs.python.org/3/tutorial/introduction.html)",
+      "Bash(python backup.py)",
+      "Bash(python backup.py list)",
+      "Bash(gh --version)"
+    ]
+  }
+}

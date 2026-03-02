@@ -1,0 +1,20 @@
+# API key — NEVER commit this
+.env
+
+# Database — large binary files, regenerated from your documents
+data/chroma_db/
+data/backups/
+
+# Third-party UI — has its own git repo
+chromadb-admin/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db

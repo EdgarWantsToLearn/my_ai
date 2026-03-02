@@ -1,0 +1,47 @@
+Python Best Practices and Patterns
+
+## Code Style
+- Follow PEP 8: 4 spaces indentation, 79 char line limit, snake_case for variables
+- Use f-strings over .format() or %: f"Hello {name}" is cleaner and faster
+- Use list comprehensions for simple transformations: [x*2 for x in items]
+- Avoid global variables — pass data through function arguments instead
+
+## Functions
+- One function = one responsibility. If you need "and" in the name, split it.
+- Default arguments are evaluated once: use None as default for mutable objects
+  BAD:  def f(items=[]):   # same list reused across calls
+  GOOD: def f(items=None): items = items or []
+- Use *args and **kwargs for flexible interfaces
+- Return early to avoid deep nesting (guard clauses)
+
+## Error Handling
+- Catch specific exceptions, never bare except:
+  BAD:  except Exception: pass
+  GOOD: except ValueError as e: logger.error(e)
+- Use context managers (with) for files, connections, locks
+- Always clean up resources: files, database connections, network sockets
+
+## Data Structures
+- Use dict.get(key, default) instead of checking key existence manually
+- Use collections.defaultdict for grouping
+- Use dataclasses or NamedTuple for structured data instead of plain dicts
+- Sets for membership testing (O(1) vs list O(n)): if item in my_set
+
+## Performance
+- Profile before optimizing — don't guess bottlenecks
+- Use generators for large sequences: yield instead of building full list
+- String concatenation in loops: use "".join(parts) not += in loop
+- Cache expensive results with functools.lru_cache
+
+## Common Pitfalls
+- Mutable default arguments (see above)
+- Late binding in closures: lambda in loops captures variable by reference
+- Integer division: 5/2 = 2.5, use 5//2 = 2 for integer division
+- Comparing to None: use `is None` not `== None`
+- Truthiness: empty list [], 0, "", None are all falsy
+
+## Testing
+- Write tests for edge cases: empty input, None, max values, wrong types
+- Use pytest for simple and powerful testing
+- Arrange-Act-Assert pattern for test structure
+- Mock external dependencies (API calls, file system) in tests

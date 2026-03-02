@@ -1,0 +1,48 @@
+Clean Code Principles for Any Language
+
+## Naming
+- Variables and functions: describe what they ARE or DO
+  BAD:  d, tmp, data2, flag, x
+  GOOD: user_email, retry_count, is_authenticated, parsed_response
+- Booleans: start with is_, has_, can_, should_: is_valid, has_permission
+- Functions: use verbs — get_user(), calculate_total(), send_email()
+- Classes: use nouns — UserAccount, PaymentProcessor, DatabaseConnection
+- Constants: UPPER_SNAKE_CASE — MAX_RETRIES, DEFAULT_TIMEOUT
+
+## Functions
+- Ideal size: fits on one screen (< 20 lines)
+- Maximum 3 parameters — if more, group into an object/dict
+- No side effects unless explicitly named: get_user() should not also log
+- Don't mix abstraction levels: high-level logic + low-level detail = confusion
+
+## Comments
+- Don't comment WHAT the code does — the code shows that
+- Comment WHY a decision was made, especially non-obvious ones
+- Comment workarounds: # Workaround for API bug — remove after v2.1
+- Delete commented-out code — use git to recover old code
+
+## Structure
+- Related code stays together — group by feature, not by type
+- Keep files focused — one class or one feature per file
+- Avoid deep nesting — max 3 levels. Extract functions instead.
+- Fail fast — validate inputs at the top, return early on errors
+
+## DRY (Don't Repeat Yourself)
+- If code appears 3+ times, extract it into a function
+- But don't over-abstract: two similar things may be coincidentally similar
+- Duplication is better than the wrong abstraction
+
+## SOLID Principles (simplified)
+- Single Responsibility: each class/function does one thing
+- Open/Closed: add features by extending, not modifying existing code
+- Liskov Substitution: subclasses must work wherever parent class is used
+- Interface Segregation: small specific interfaces over large general ones
+- Dependency Inversion: depend on abstractions, not concrete implementations
+
+## Code Smells to Eliminate
+- Long functions (> 30 lines): extract sub-functions
+- Long parameter lists (> 4 params): create a config object
+- Duplicate code: extract shared logic
+- Dead code (unused variables, functions): delete it
+- Magic numbers: replace 86400 with SECONDS_IN_DAY = 86400
+- God class: one class that does everything — split it

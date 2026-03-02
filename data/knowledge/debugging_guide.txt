@@ -1,0 +1,47 @@
+Debugging Guide — How to Find and Fix Bugs Efficiently
+
+## Debugging Mindset
+- Read the full error message — the answer is usually in the last line
+- Reproduce the bug with the smallest possible input
+- Change one thing at a time when testing fixes
+- Never assume — verify with print() or a debugger
+
+## Python Error Types and What They Mean
+- SyntaxError: code won't even parse — missing colon, bracket, quote
+- NameError: variable used before being defined, or typo in name
+- TypeError: wrong type passed to function (string where int expected, etc.)
+- ValueError: right type but wrong value (int("abc"), list.index(missing))
+- AttributeError: object doesn't have that method/property — check the type
+- KeyError: dictionary key doesn't exist — use .get() instead of []
+- IndexError: list index out of range — check list length before accessing
+- ImportError: module not found — check pip install and spelling
+- RecursionError: infinite recursion — missing or wrong base case
+
+## Step-by-Step Debug Process
+1. Read the traceback bottom-up — last line is the actual error
+2. Find the exact line number
+3. Print the variables at that line to see their actual values
+4. Check if the type is what you expect: print(type(variable))
+5. Isolate the failing code in a small test script
+6. Fix root cause, not symptoms
+
+## Common Bug Patterns
+- Off-by-one errors: range(n) goes 0 to n-1, not 1 to n
+- Mutation inside loop: modifying a list while iterating it
+- Wrong indentation: Python uses indentation as syntax
+- Forgetting return: function returns None when it should return a value
+- Variable shadowing: local variable hiding outer variable with same name
+- API not returning what you expect: always print the raw response first
+
+## Debugging Tools
+- print() / pprint(): fastest way to see variable values
+- Python debugger: import pdb; pdb.set_trace() — step through code
+- VS Code debugger: set breakpoints and inspect variables visually
+- logging module: better than print for production code
+- assert statements: assert condition, "message" — fail fast with context
+
+## Reading Stack Traces
+The stack trace shows the call chain. Read from bottom to top:
+- Bottom = where error actually occurred
+- Lines above = what called what
+- File name and line number are always shown — go there first
