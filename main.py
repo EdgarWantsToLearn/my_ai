@@ -8,8 +8,13 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt
-from agent.core import CodingAgent
+from agent.core import CodingAgent, extract_python_code
+from agent.tools import security
 from config import AI_NAME
+
+# Max number of times the agent may auto-correct its own failing code
+# before the error is surfaced to the user.
+_MAX_AUTOFIX = 2
 
 console = Console()
 
@@ -75,6 +80,52 @@ def main():
             response = agent.chat(user_input)
             console.print(Markdown(response))
             console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
+
+            # ── Auto-correction loop ────────────────────────────────────────
+            # If the response contains a Python block, run it via SecurityManager.
+            # On failure, feed the error back to the agent and let it self-correct
+            # (up to _MAX_AUTOFIX times). Only then ask the user for feedback.
+            code = extract_python_code(response)
+            for attempt in range(1, _MAX_AUTOFIX + 1):
+                if code is None:
+                    break  # no (more) code to run
+
+                result = security.call("run_code", code=code)
+
+                if result.get("success"):
+                    output = result.get("output", "").strip()
+                    if output:
+                        console.print(Panel(output, title="Output", border_style="green"))
+                    break  # success — exit auto-fix loop
+
+                # User denied execution — stop silently
+                if "denied by user" in result.get("error", ""):
+                    break
+
+                error = result.get("output") or result.get("error", "Unknown error")
+
+                if attempt == _MAX_AUTOFIX:
+                    console.print(
+                        f"[red]Auto-correction: max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
+                        f"[dim]{error}[/dim]"
+                    )
+                    break
+
+                # Feed the error back to the agent for self-correction
+                console.print(
+                    f"[yellow]Code error (attempt {attempt}/{_MAX_AUTOFIX}) — "
+                    "asking the agent to self-correct…[/yellow]"
+                )
+                fix_prompt = (
+                    f"The code you provided failed with this error:\n```\n{error}\n```\n"
+                    "Please fix the code."
+                )
+                response = agent.chat(fix_prompt)
+                console.print(Markdown(response))
+                console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
+                code = extract_python_code(response)
+            # ── End auto-correction loop ────────────────────────────────────
+
             ask_feedback(agent)
         except anthropic.AuthenticationError:
             console.print("[bold red]Authentication failed.[/bold red] Check your ANTHROPIC_API_KEY in .env")

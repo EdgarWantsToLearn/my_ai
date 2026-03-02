@@ -1,3 +1,4 @@
+import re
 import time
 import anthropic
 from config import ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME
@@ -9,7 +10,9 @@ _RETRY_DELAYS = (1, 2, 4)
 # Slot-based context budget (tokens).
 _TOTAL_BUDGET   = 4_000  # total context window reserved for memory
 _SYSTEM_RESERVE =   500  # Priority 1 — always held back for SYSTEM_PROMPT
-_MAX_PAST       =     5  # Priority 3 — max conversation exchanges to consider
+_MAX_PAST       =     5  # Priority 3 — max exchanges kept in the active window
+_FETCH_PAST     =    20  # how many exchanges to retrieve for the summarisation pass
+                         # (_FETCH_PAST > _MAX_PAST so past[_MAX_PAST:] is non-empty)
 
 
 class CodingAgent:
@@ -36,11 +39,11 @@ class CodingAgent:
 
         # 2. Then knowledge base and past conversations (fetch up to _MAX_PAST)
         knowledge_chunks = self.memory.search_knowledge(user_message, n=3)
-        past_exchanges = self.memory.search_conversations(user_message, n=_MAX_PAST)
+        past_exchanges = self.memory.search_conversations(user_message, n=_FETCH_PAST)
 
         # 3. Prune context to stay under token budget
         corrections, knowledge_chunks, past_exchanges = _prune_context(
-            corrections, knowledge_chunks, past_exchanges
+            corrections, knowledge_chunks, past_exchanges, memory=self.memory
         )
 
         # 4. Build context block (corrections injected at top)
@@ -174,6 +177,7 @@ def _prune_context(
     knowledge: list,
     past: list,
     max_tokens: int = _TOTAL_BUDGET,
+    memory=None,
 ) -> tuple[list, list, list]:
     """
     Slot-based context window manager.
@@ -187,6 +191,11 @@ def _prune_context(
 
     If budget is tight, Priority 4 (knowledge) is dropped first, then the
     oldest Priority 3 exchanges, while Priority 2 (corrections) is always kept.
+
+    memory (optional): Memory instance.  When provided, every exchange that
+    falls beyond the _MAX_PAST hard cap is condensed by
+    memory.summarize_old_exchange() and stored in the knowledge collection
+    (source='summary') so its semantic content remains retrievable.
     """
     available = max_tokens - _SYSTEM_RESERVE   # e.g. 3,500 usable tokens
 
@@ -206,6 +215,14 @@ def _prune_context(
             used += cost
         else:
             break  # older entries dropped; contiguous recent history preserved
+
+    # ── Summarise exchanges beyond the hard cap ─────────────────────────────────
+    # past[_MAX_PAST:] are exchanges that will never fit in the active window.
+    # Compress each one into a short digest saved to the knowledge collection so
+    # their content stays semantically searchable in future turns.
+    if memory is not None:
+        for dropped in past[_MAX_PAST:]:
+            memory.summarize_old_exchange(dropped)
 
     # ── Priority 4: Knowledge — fill whatever budget remains ───────────────────
     kept_knowledge = []
@@ -234,3 +251,14 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
         parts.append("### Relevant past exchanges\n" + "\n---\n".join(past))
 
     return "\n\n".join(parts)
+
+
+def extract_python_code(text: str) -> str | None:
+    """
+    Extract the first ```python ... ``` block from a markdown response.
+    Returns the code as a string, or None if no block is found.
+    """
+    match = re.search(r"```python\s*\n(.*?)```", text, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return None

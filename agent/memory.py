@@ -7,9 +7,14 @@ Three collections:
 """
 
 import chromadb
+import hashlib
 from chromadb.utils import embedding_functions
 from datetime import datetime
 import uuid
+
+# Word limits used when condensing a dropped exchange into a summary.
+_SUMMARY_Q_WORDS = 40
+_SUMMARY_A_WORDS = 100
 
 
 class Memory:
@@ -212,6 +217,46 @@ class Memory:
             documents=[doc],
             ids=[str(uuid.uuid4())],
             metadatas=[{"source": "user_validated", "timestamp": datetime.now().isoformat()}],
+        )
+
+    # ── Summarisation ──────────────────────────────────────────────────────────
+
+    def summarize_old_exchange(self, exchange_text: str):
+        """
+        Compress a conversation exchange that is about to be dropped from the
+        active context window into a short digest, then store it in the
+        knowledge collection (source='summary') so it remains accessible via
+        semantic search in future turns.
+
+        exchange_text format (produced by save_exchange):
+            "User: <question>\\nAssistant: <answer>"
+
+        Deduplication: the digest is hashed with MD5; if an identical summary
+        already exists it is silently skipped (uses the same chunk-hash
+        infrastructure as ingest.py).
+        """
+        # Split into question / answer parts
+        parts = exchange_text.split("\nAssistant:", 1)
+        q_raw = parts[0].removeprefix("User:").strip()
+        a_raw = parts[1].strip() if len(parts) > 1 else ""
+
+        q_summary = " ".join(q_raw.split()[:_SUMMARY_Q_WORDS])
+        a_summary = " ".join(a_raw.split()[:_SUMMARY_A_WORDS])
+
+        doc = f"[Archived exchange summary]\nQ: {q_summary}\nA: {a_summary}"
+
+        content_hash = hashlib.md5(doc.encode("utf-8")).hexdigest()
+        if self.is_chunk_known(content_hash):
+            return  # identical summary already stored
+
+        self.knowledge.add(
+            documents=[doc],
+            ids=[str(uuid.uuid4())],
+            metadatas=[{
+                "source": "summary",
+                "timestamp": datetime.now().isoformat(),
+                "content_hash": content_hash,
+            }],
         )
 
     # ── Stats ──────────────────────────────────────────────────────────────────
