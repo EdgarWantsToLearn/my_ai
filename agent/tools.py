@@ -17,7 +17,7 @@ Direct calls to tool functions are for testing only.
 
 Tool classification
 -------------------
-  SAFE      list_files, read_file   — sandboxed, read-only; run automatically
+  SAFE      scan_project_structure, list_files, read_file — sandboxed, read-only; run automatically
   DANGEROUS run_code                — executes arbitrary code; always needs approval
 
 Large output protection
@@ -65,6 +65,40 @@ def _safe_path(raw_path: str) -> str | None:
     if resolved.startswith(PROJECT_ROOT + os.sep) or resolved == PROJECT_ROOT:
         return resolved
     return None
+
+
+# ── Directory tree helper ──────────────────────────────────────────────────────
+
+# Directories and file extensions skipped by scan_project_structure.
+_IGNORE_DIRS = frozenset({
+    "__pycache__", ".git", ".venv", "venv",
+    "chromadb-admin", "chroma_db", "backups", ".claude",
+})
+_IGNORE_EXTS = frozenset({".pyc", ".pyo"})
+
+
+def _build_tree(path: str, prefix: str, lines: list):
+    """Recursive helper: appends tree lines for one directory level."""
+    try:
+        # Dirs first, then files — both sorted alphabetically.
+        entries = sorted(os.scandir(path), key=lambda e: (e.is_file(), e.name.lower()))
+    except PermissionError:
+        return
+
+    entries = [
+        e for e in entries
+        if not (e.is_dir() and e.name in _IGNORE_DIRS)
+        and not (e.is_file() and os.path.splitext(e.name)[1] in _IGNORE_EXTS)
+    ]
+
+    for i, entry in enumerate(entries):
+        is_last   = (i == len(entries) - 1)
+        connector = r"\-- " if is_last else "+-- "
+        label     = entry.name + ("/" if entry.is_dir() else "")
+        lines.append(prefix + connector + label)
+        if entry.is_dir():
+            extension = "    " if is_last else "|   "
+            _build_tree(entry.path, prefix + extension, lines)
 
 
 # ── Tool functions ─────────────────────────────────────────────────────────────
@@ -146,6 +180,23 @@ def list_files(directory: str = ".") -> dict:
         return {"success": False, "files": [], "error": str(e)}
 
 
+def scan_project_structure() -> dict:
+    """
+    Return a recursive directory tree of PROJECT_ROOT as a formatted text string.
+
+    Skips: __pycache__, .git, .venv, venv, chromadb-admin, chroma_db, backups,
+           .claude, *.pyc, *.pyo
+
+    SAFE: read-only, takes no user-supplied path — always anchored to PROJECT_ROOT.
+    Use this before read_file() to locate the exact path of any file.
+    """
+    root_name = os.path.basename(PROJECT_ROOT)
+    lines = [root_name + "/"]
+    _build_tree(PROJECT_ROOT, "", lines)
+    tree = "\n".join(lines)
+    return {"success": True, "tree": _truncate_output(tree)}
+
+
 # ── SecurityManager ────────────────────────────────────────────────────────────
 
 class SecurityManager:
@@ -172,7 +223,7 @@ class SecurityManager:
     """
 
     # Auto-run without asking the user.
-    SAFE: frozenset[str] = frozenset({"list_files", "read_file"})
+    SAFE: frozenset[str] = frozenset({"scan_project_structure", "list_files", "read_file"})
 
     # Must receive explicit y/yes before executing.
     DANGEROUS: frozenset[str] = frozenset({"run_code"})
@@ -185,9 +236,10 @@ class SecurityManager:
 
     def __init__(self):
         self._registry: dict[str, object] = {
-            "run_code":   run_code,
-            "read_file":  read_file,
-            "list_files": list_files,
+            "scan_project_structure": scan_project_structure,
+            "run_code":               run_code,
+            "read_file":              read_file,
+            "list_files":             list_files,
         }
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -285,7 +337,8 @@ security = SecurityManager()
 
 # Legacy registry kept for backward compatibility and direct testing.
 TOOLS = {
-    "run_code":   run_code,
-    "read_file":  read_file,
-    "list_files": list_files,
+    "scan_project_structure": scan_project_structure,
+    "run_code":               run_code,
+    "read_file":              read_file,
+    "list_files":             list_files,
 }
