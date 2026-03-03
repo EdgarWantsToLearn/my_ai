@@ -7,6 +7,22 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 AI_NAME = os.getenv("AI_NAME", "DevBot")
 MODEL = "claude-opus-4-6"
 
+# ── RAG context budget ─────────────────────────────────────────────────────────
+# RAG_TOTAL_BUDGET   : tokens reserved for the full RAG memory block
+#                      (corrections + past conversations + knowledge chunks).
+#                      Raised to 8 000 to handle code-heavy exchanges comfortably:
+#                      5 exchanges x ~800 tok avg = 4 000, leaving ~3 600 for
+#                      knowledge chunks and corrections.
+# RAG_SYSTEM_RESERVE : always held back for SYSTEM_PROMPT (never counted in RAG).
+# RAG_MAX_PAST       : hard cap on exchanges kept in the active context window.
+# RAG_FETCH_PAST     : exchanges fetched from ChromaDB before reranking;
+#                      must be > RAG_MAX_PAST so past[RAG_MAX_PAST:] is non-empty
+#                      for auto-summarisation to trigger.
+RAG_TOTAL_BUDGET   = 8_000   # tokens  (was 4_000)
+RAG_SYSTEM_RESERVE =   500   # tokens
+RAG_MAX_PAST       =     5   # exchanges
+RAG_FETCH_PAST     =    20   # exchanges
+
 SYSTEM_PROMPT = """You are {name}, an elite coding assistant, software architect, and technical mentor.
 
 ## Your expertise

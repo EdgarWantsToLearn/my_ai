@@ -1,18 +1,21 @@
 import re
 import time
 import anthropic
-from config import ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME
+from config import (
+    ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME,
+    RAG_TOTAL_BUDGET, RAG_SYSTEM_RESERVE, RAG_MAX_PAST, RAG_FETCH_PAST,
+)
 from agent.memory import Memory
 
 # Exponential backoff delays in seconds (3 retries → 4 total attempts max).
 _RETRY_DELAYS = (1, 2, 4)
 
-# Slot-based context budget (tokens).
-_TOTAL_BUDGET   = 4_000  # total context window reserved for memory
-_SYSTEM_RESERVE =   500  # Priority 1 — always held back for SYSTEM_PROMPT
-_MAX_PAST       =     5  # Priority 3 — max exchanges kept in the active window
-_FETCH_PAST     =    20  # how many exchanges to retrieve for the summarisation pass
-                         # (_FETCH_PAST > _MAX_PAST so past[_MAX_PAST:] is non-empty)
+# Slot-based context budget (tokens) — configured in config.py.
+_TOTAL_BUDGET   = RAG_TOTAL_BUDGET    # tokens reserved for RAG memory block
+_SYSTEM_RESERVE = RAG_SYSTEM_RESERVE  # Priority 1 — always held back for SYSTEM_PROMPT
+_MAX_PAST       = RAG_MAX_PAST        # Priority 3 — max exchanges in active window
+_FETCH_PAST     = RAG_FETCH_PAST      # fetched from ChromaDB before reranking
+                                      # (_FETCH_PAST > _MAX_PAST so summarisation triggers)
 
 
 class CodingAgent:
