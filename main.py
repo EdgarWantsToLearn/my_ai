@@ -82,45 +82,72 @@ def main():
             console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
 
             # ── Auto-correction loop ────────────────────────────────────────
-            # If the response contains a Python block, run it via SecurityManager.
-            # On failure, feed the error back to the agent and let it self-correct
-            # (up to _MAX_AUTOFIX times). Only then ask the user for feedback.
+            # For each attempt:
+            #   1. Run the code via SecurityManager (requires user y/n).
+            #   2. If execution fails  → feed stderr to agent → retry.
+            #   3. If execution passes → lint the code (SAFE, auto-run).
+            #   4. If lint has errors  → feed issues to agent → retry.
+            #   5. If lint passes      → done, break.
+            # Counter is shared across both error types (max _MAX_AUTOFIX total).
             code = extract_python_code(response)
             for attempt in range(1, _MAX_AUTOFIX + 1):
                 if code is None:
-                    break  # no (more) code to run
+                    break  # agent stopped providing code
 
-                result = security.call("run_code", code=code)
+                # ── Step 1: Execute ─────────────────────────────────────────
+                run_result = security.call("run_code", code=code)
 
-                if result.get("success"):
-                    output = result.get("output", "").strip()
-                    if output:
-                        console.print(Panel(output, title="Output", border_style="green"))
-                    break  # success — exit auto-fix loop
+                if "denied by user" in run_result.get("error", ""):
+                    break  # user said N — exit silently
 
-                # User denied execution — stop silently
-                if "denied by user" in result.get("error", ""):
-                    break
+                if not run_result.get("success"):
+                    error = run_result.get("output") or run_result.get("error", "Unknown error")
+                    if attempt == _MAX_AUTOFIX:
+                        console.print(
+                            f"[red]Auto-correction: max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
+                            f"[dim]{error}[/dim]"
+                        )
+                        break
+                    console.print(
+                        f"[yellow]Execution error (attempt {attempt}/{_MAX_AUTOFIX}) — "
+                        "asking the agent to self-correct…[/yellow]"
+                    )
+                    response = agent.chat(
+                        f"The code failed with this error:\n```\n{error}\n```\nPlease fix it."
+                    )
+                    console.print(Markdown(response))
+                    console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
+                    code = extract_python_code(response)
+                    continue
 
-                error = result.get("output") or result.get("error", "Unknown error")
+                # ── Step 2: Display output ──────────────────────────────────
+                exec_output = run_result.get("output", "").strip()
+                if exec_output:
+                    console.print(Panel(exec_output, title="Output", border_style="green"))
 
+                # ── Step 3: Lint ────────────────────────────────────────────
+                lint_result = security.call("lint_code", code=code)
+
+                if not lint_result.get("has_errors"):
+                    break  # execution OK + lint OK — done
+
+                lint_output = lint_result.get("output", "")
+                lint_tool   = lint_result.get("tool", "linter")
                 if attempt == _MAX_AUTOFIX:
                     console.print(
-                        f"[red]Auto-correction: max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
-                        f"[dim]{error}[/dim]"
+                        f"[red]Lint ({lint_tool}): max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
+                        f"[dim]{lint_output}[/dim]"
                     )
                     break
-
-                # Feed the error back to the agent for self-correction
                 console.print(
-                    f"[yellow]Code error (attempt {attempt}/{_MAX_AUTOFIX}) — "
-                    "asking the agent to self-correct…[/yellow]"
+                    f"[yellow]Code runs but has quality issues ({lint_tool}, "
+                    f"attempt {attempt}/{_MAX_AUTOFIX}) — asking the agent to fix…[/yellow]"
                 )
-                fix_prompt = (
-                    f"The code you provided failed with this error:\n```\n{error}\n```\n"
-                    "Please fix the code."
+                console.print(Panel(lint_output, title=f"Lint issues ({lint_tool})", border_style="yellow"))
+                response = agent.chat(
+                    f"Your code runs but the linter ({lint_tool}) reported these issues:\n"
+                    f"```\n{lint_output}\n```\nPlease fix the quality issues."
                 )
-                response = agent.chat(fix_prompt)
                 console.print(Markdown(response))
                 console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
                 code = extract_python_code(response)

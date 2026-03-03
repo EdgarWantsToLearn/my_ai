@@ -17,8 +17,8 @@ Direct calls to tool functions are for testing only.
 
 Tool classification
 -------------------
-  SAFE      scan_project_structure, list_files, read_file — sandboxed, read-only; run automatically
-  DANGEROUS run_code                — executes arbitrary code; always needs approval
+  SAFE      scan_project_structure, lint_code, list_files, read_file — sandboxed, read-only; run automatically
+  DANGEROUS run_code               — executes arbitrary code; always needs approval
 
 Large output protection
 -----------------------
@@ -28,6 +28,8 @@ Large output protection
 
 import subprocess
 import os
+import sys
+import tempfile
 
 # ── Large output protection ────────────────────────────────────────────────────
 
@@ -197,6 +199,119 @@ def scan_project_structure() -> dict:
     return {"success": True, "tree": _truncate_output(tree)}
 
 
+# ── Lint constants ──────────────────────────────────────────────────────────────
+
+# pylint: minimum acceptable score (0-10) before triggering re-correction.
+_LINT_SCORE_THRESHOLD = 7.0
+
+# flake8 / pyflakes codes considered critical (trigger re-correction).
+# E1xx = indentation  E7xx = statements  E9xx = syntax/runtime
+# F811 = redefinition  F821 = undefined name
+_LINT_ERROR_PREFIXES = ("E1", "E7", "E9", "F811", "F821")
+
+
+def lint_code(code: str) -> dict:
+    """
+    Run static analysis on a Python code snippet and report quality issues.
+
+    Strategy
+    --------
+    1. Try flake8 via `sys.executable -m flake8`  (fast, focused)
+    2. Fall back to pylint via `sys.executable -m pylint`
+    3. If neither is installed, return has_errors=False (skip silently)
+
+    Critical errors (has_errors=True)
+    -----------------------------------
+    flake8 : codes starting with E1 (indentation), E7 (statements),
+             E9 (syntax/runtime), F811 (redef), F821 (undefined name)
+    pylint : overall score < _LINT_SCORE_THRESHOLD (default 7.0/10)
+
+    SAFE: pure static analysis — the code is never executed.
+    """
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", suffix=".py", delete=False, encoding="utf-8"
+    )
+    try:
+        tmp.write(code)
+        tmp.close()
+
+        # ── flake8 ─────────────────────────────────────────────────────────────
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "flake8", "--max-line-length=120", tmp.name],
+                capture_output=True, text=True, timeout=15,
+            )
+            # "No module named flake8" on stderr means the package is absent;
+            # Python itself ran fine so FileNotFoundError is never raised.
+            if "No module named" in result.stderr:
+                raise FileNotFoundError
+
+            output = result.stdout.replace(tmp.name, "<snippet>").strip()
+
+            has_errors = False
+            for line in output.splitlines():
+                # Format: <snippet>:<line>:<col>: CODE message
+                if ": " in line:
+                    code_token = line.split(": ", 1)[1].split()[0]  # e.g. "E302"
+                    if any(code_token.startswith(p) for p in _LINT_ERROR_PREFIXES):
+                        has_errors = True
+                        break
+
+            return {
+                "success":    True,
+                "tool":       "flake8",
+                "output":     output if output else "No issues found.",
+                "has_errors": has_errors,
+            }
+        except FileNotFoundError:
+            pass  # flake8 not installed → try pylint
+
+        # ── pylint ─────────────────────────────────────────────────────────────
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pylint", "--score=yes", tmp.name],
+                capture_output=True, text=True, timeout=20,
+            )
+            if "No module named" in result.stderr:
+                raise FileNotFoundError
+
+            output = result.stdout.replace(tmp.name, "<snippet>").strip()
+
+            score: float | None = None
+            for line in reversed(output.splitlines()):
+                if "rated at" in line:
+                    try:
+                        score = float(line.split("rated at")[1].split("/")[0].strip())
+                    except (ValueError, IndexError):
+                        pass
+                    break
+
+            has_errors = (score is not None and score < _LINT_SCORE_THRESHOLD)
+            return {
+                "success":    True,
+                "tool":       "pylint",
+                "output":     _truncate_output(output) if output else "No issues found.",
+                "has_errors": has_errors,
+                "score":      score,
+            }
+        except FileNotFoundError:
+            pass  # pylint not installed either
+
+        # ── no linter available ────────────────────────────────────────────────
+        return {
+            "success":    True,
+            "tool":       "none",
+            "output":     "No linter available (install flake8 or pylint).",
+            "has_errors": False,
+        }
+
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
 # ── SecurityManager ────────────────────────────────────────────────────────────
 
 class SecurityManager:
@@ -223,7 +338,7 @@ class SecurityManager:
     """
 
     # Auto-run without asking the user.
-    SAFE: frozenset[str] = frozenset({"scan_project_structure", "list_files", "read_file"})
+    SAFE: frozenset[str] = frozenset({"scan_project_structure", "lint_code", "list_files", "read_file"})
 
     # Must receive explicit y/yes before executing.
     DANGEROUS: frozenset[str] = frozenset({"run_code"})
@@ -237,6 +352,7 @@ class SecurityManager:
     def __init__(self):
         self._registry: dict[str, object] = {
             "scan_project_structure": scan_project_structure,
+            "lint_code":              lint_code,
             "run_code":               run_code,
             "read_file":              read_file,
             "list_files":             list_files,
@@ -338,6 +454,7 @@ security = SecurityManager()
 # Legacy registry kept for backward compatibility and direct testing.
 TOOLS = {
     "scan_project_structure": scan_project_structure,
+    "lint_code":              lint_code,
     "run_code":               run_code,
     "read_file":              read_file,
     "list_files":             list_files,
