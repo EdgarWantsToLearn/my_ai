@@ -3,6 +3,7 @@ Entry point — run this to talk to your AI.
 Usage: python main.py
 """
 
+import os
 import anthropic
 from rich.console import Console
 from rich.markdown import Markdown
@@ -10,11 +11,16 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from agent.core import CodingAgent, extract_python_code
 from agent.tools import security
+from agent.memory import Memory
 from config import AI_NAME
+from ingest import ingest_file, ingest_url
 
 # Max number of times the agent may auto-correct its own failing code
 # before the error is surfaced to the user.
 _MAX_AUTOFIX = 2
+
+# Number of results to show when searching for chunks to forget.
+_FORGET_SHOW = 5
 
 console = Console()
 
@@ -22,7 +28,8 @@ console = Console()
 def print_welcome():
     console.print(Panel(
         f"[bold cyan]{AI_NAME}[/bold cyan] — Your personal coding AI\n"
-        "[dim]Commands: 'reset' | 'stats' | 'exit'[/dim]",
+        "[dim]Commands: 'reset' | 'stats' | 'exit'\n"
+        "Slash commands: '/learn <path|url>' | '/forget <keyword>'[/dim]",
         border_style="cyan",
     ))
 
@@ -45,6 +52,117 @@ def ask_feedback(agent: CodingAgent):
             console.print("[dim]Correction saved. I will remember this.[/dim]")
     except (KeyboardInterrupt, EOFError):
         pass
+
+
+def handle_learn(arg: str, memory: Memory):
+    """
+    /learn <path|url>
+    Ingest a file, folder, or URL into the knowledge base without leaving the chat.
+    """
+    if not arg:
+        console.print("[yellow]Usage: /learn <file|folder|url>[/yellow]")
+        return
+
+    target = arg.strip()
+
+    if target.startswith("http://") or target.startswith("https://"):
+        ingest_url(target, memory)
+    elif os.path.isdir(target):
+        files = [
+            os.path.join(target, f)
+            for f in os.listdir(target)
+            if f.endswith(".txt") or f.endswith(".pdf")
+        ]
+        if not files:
+            console.print(f"[yellow]No .txt or .pdf files found in {target}[/yellow]")
+            return
+        for path in sorted(files):
+            ingest_file(path, memory)
+    elif os.path.isfile(target):
+        ingest_file(target, memory)
+    else:
+        console.print(f"[red]Not found:[/red] {target}")
+        return
+
+    stats = memory.stats()
+    console.print(
+        f"[dim]Memory: {stats['conversations']} conversations | "
+        f"{stats['knowledge_chunks']} knowledge chunks | "
+        f"{stats['corrections']} corrections[/dim]"
+    )
+
+
+def handle_forget(keyword: str, memory: Memory):
+    """
+    /forget <keyword>
+    Search corrections + knowledge collections for keyword, confirm, then delete.
+    """
+    if not keyword:
+        console.print("[yellow]Usage: /forget <keyword>[/yellow]")
+        return
+
+    keyword = keyword.strip()
+    to_delete: dict[str, list[str]] = {"knowledge": [], "corrections": []}
+
+    # ── Search knowledge ──────────────────────────────────────────────────────
+    k_count = memory.knowledge.count()
+    if k_count > 0:
+        k_results = memory.knowledge.query(
+            query_texts=[keyword],
+            n_results=min(_FORGET_SHOW, k_count),
+            include=["documents"],
+        )
+        k_ids  = k_results["ids"][0]   if k_results["ids"]   else []
+        k_docs = k_results["documents"][0] if k_results["documents"] else []
+        if k_ids:
+            console.print(f"\n[bold]Knowledge matches for '[cyan]{keyword}[/cyan]':[/bold]")
+            for i, (doc_id, doc) in enumerate(zip(k_ids, k_docs), 1):
+                preview = doc[:120].replace("\n", " ")
+                console.print(f"  [{i}] [dim]{preview}…[/dim]")
+            to_delete["knowledge"] = k_ids
+
+    # ── Search corrections ────────────────────────────────────────────────────
+    c_count = memory.corrections.count()
+    if c_count > 0:
+        c_results = memory.corrections.query(
+            query_texts=[keyword],
+            n_results=min(_FORGET_SHOW, c_count),
+            include=["documents"],
+        )
+        c_ids  = c_results["ids"][0]   if c_results["ids"]   else []
+        c_docs = c_results["documents"][0] if c_results["documents"] else []
+        if c_ids:
+            console.print(f"\n[bold]Correction matches for '[cyan]{keyword}[/cyan]':[/bold]")
+            for i, (doc_id, doc) in enumerate(zip(c_ids, c_docs), 1):
+                preview = doc[:120].replace("\n", " ")
+                console.print(f"  [{i}] [dim]{preview}…[/dim]")
+            to_delete["corrections"] = c_ids
+
+    total = len(to_delete["knowledge"]) + len(to_delete["corrections"])
+    if total == 0:
+        console.print(f"[dim]No entries found matching '{keyword}'.[/dim]")
+        return
+
+    console.print(f"\n[yellow]{total} entries found.[/yellow]")
+    try:
+        answer = Prompt.ask(
+            "[bold red]Delete all shown entries?[/bold red] [y/N]",
+            default="n",
+        ).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Cancelled.[/dim]")
+        return
+
+    if answer not in ("y", "yes"):
+        console.print("[dim]Cancelled — nothing deleted.[/dim]")
+        return
+
+    if to_delete["knowledge"]:
+        memory.knowledge.delete(ids=to_delete["knowledge"])
+    if to_delete["corrections"]:
+        memory.corrections.delete(ids=to_delete["corrections"])
+
+    console.print(f"[green]Deleted {total} entries matching '{keyword}'.[/green]")
 
 
 def main():
@@ -73,6 +191,14 @@ def main():
         if user_input.lower() == "stats":
             stats = agent.memory_stats()
             console.print(f"[dim]Conversations: {stats['conversations']} | Knowledge: {stats['knowledge_chunks']} | Corrections: {stats['corrections']}[/dim]")
+            continue
+
+        if user_input.startswith("/learn"):
+            handle_learn(user_input[len("/learn"):].strip(), agent.memory)
+            continue
+
+        if user_input.startswith("/forget"):
+            handle_forget(user_input[len("/forget"):].strip(), agent.memory)
             continue
 
         console.print(f"\n[bold cyan]{AI_NAME}[/bold cyan]")
