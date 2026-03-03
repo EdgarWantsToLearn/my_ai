@@ -14,7 +14,18 @@
       "Bash(python ingest.py https://docs.python.org/3/tutorial/introduction.html)",
       "Bash(python backup.py)",
       "Bash(python backup.py list)",
-      "Bash(gh --version)"
+      "Bash(gh --version)",
+      "Bash(python -c \"import agent.memory; import agent.core; import agent.tools; import config; import ingest; import backup; print\\(''All imports OK''\\)\")",
+      "Bash(python generate_doc.py)",
+      "Bash(python -c \"from docx import Document; print\\(''python-docx OK''\\)\")",
+      "Bash(python -c \"import main; print\\(''main.py imports OK''\\)\")",
+      "Bash(python -c \"from agent.core import CodingAgent; from agent.memory import Memory; print\\(''Imports OK''\\)\")",
+      "Bash(python -c \"from config import SYSTEM_PROMPT; print\\(''SYSTEM_PROMPT OK, length:'', len\\(SYSTEM_PROMPT\\), ''chars''\\); print\\(\\); print\\(SYSTEM_PROMPT[SYSTEM_PROMPT.find\\(''## Available tools''\\):][:600]\\)\")",
+      "Bash(python -m pylint --version)",
+      "Bash(pip install \"flake8>=7.0.0\" -q)",
+      "Bash(python -m flake8 --version)",
+      "Bash(python -c \"import docx; print\\(''ok''\\)\")",
+      "Bash(python _build_docx.py)"
     ]
   }
 }
