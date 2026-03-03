@@ -25,7 +25,9 @@
       "Bash(pip install \"flake8>=7.0.0\" -q)",
       "Bash(python -m flake8 --version)",
       "Bash(python -c \"import docx; print\\(''ok''\\)\")",
-      "Bash(python _build_docx.py)"
+      "Bash(python _build_docx.py)",
+      "Bash(python -:*)",
+      "Bash(python -c \"from agent.memory import Memory; print\\(''Import OK''\\)\")"
     ]
   }
 }
