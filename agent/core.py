@@ -27,6 +27,20 @@ class CodingAgent:
     """
 
     def __init__(self):
+        # ── Invariant check: summarisation requires FETCH_PAST > MAX_PAST ──────
+        # _prune_context summarises past[_MAX_PAST:].  If _FETCH_PAST <= _MAX_PAST
+        # that slice is always empty → summarize_old_exchange() is never called →
+        # long-term memory silently stops compressing.  This check uses a plain
+        # if/raise (not assert) so it cannot be disabled with python -O.
+        if _FETCH_PAST <= _MAX_PAST:
+            raise ValueError(
+                f"Config error in config.py: "
+                f"RAG_FETCH_PAST ({_FETCH_PAST}) must be strictly greater than "
+                f"RAG_MAX_PAST ({_MAX_PAST}). "
+                f"Auto-summarisation requires past[_MAX_PAST:] to be non-empty. "
+                f"Fix: set RAG_FETCH_PAST > {_MAX_PAST}."
+            )
+
         self.client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         self.history = []
         self.name = AI_NAME
