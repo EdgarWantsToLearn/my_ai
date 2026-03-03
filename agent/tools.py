@@ -158,6 +158,34 @@ def read_file(path: str) -> dict:
         return {"success": False, "content": str(e)}
 
 
+def write_file(path: str, content: str) -> dict:
+    """
+    Write content to a file inside PROJECT_ROOT (sandboxed).
+
+    - Creates the file if it does not exist.
+    - Overwrites the file if it already exists.
+    - Refuses any path outside PROJECT_ROOT (path traversal blocked by _safe_path).
+
+    DANGEROUS: every call requires explicit human approval via SecurityManager.
+    """
+    safe = _safe_path(path)
+    if safe is None:
+        return {
+            "success": False,
+            "error": (
+                f"Access denied: '{path}' is outside the project directory. "
+                f"Only paths inside '{PROJECT_ROOT}' are allowed."
+            ),
+        }
+    try:
+        os.makedirs(os.path.dirname(safe), exist_ok=True)
+        with open(safe, "w", encoding="utf-8") as f:
+            f.write(content)
+        return {"success": True, "path": safe, "bytes_written": len(content.encode("utf-8"))}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 def list_files(directory: str = ".") -> dict:
     """
     List files in a directory (sandboxed to PROJECT_ROOT).
@@ -341,12 +369,13 @@ class SecurityManager:
     SAFE: frozenset[str] = frozenset({"scan_project_structure", "lint_code", "list_files", "read_file"})
 
     # Must receive explicit y/yes before executing.
-    DANGEROUS: frozenset[str] = frozenset({"run_code"})
+    DANGEROUS: frozenset[str] = frozenset({"run_code", "write_file"})
 
     # Which kwargs carry file-system paths (pre-flight sandbox check).
     _PATH_ARGS: dict[str, list[str]] = {
-        "read_file":  ["path"],
-        "list_files": ["directory"],
+        "read_file":   ["path"],
+        "list_files":  ["directory"],
+        "write_file":  ["path"],
     }
 
     def __init__(self):
@@ -356,6 +385,7 @@ class SecurityManager:
             "run_code":               run_code,
             "read_file":              read_file,
             "list_files":             list_files,
+            "write_file":             write_file,
         }
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -458,4 +488,5 @@ TOOLS = {
     "run_code":               run_code,
     "read_file":              read_file,
     "list_files":             list_files,
+    "write_file":             write_file,
 }
