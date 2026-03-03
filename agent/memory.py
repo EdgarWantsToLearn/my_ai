@@ -8,6 +8,8 @@ Three collections:
 
 import chromadb
 import hashlib
+import json
+import os
 from chromadb.utils import embedding_functions
 from datetime import datetime
 import uuid
@@ -41,9 +43,13 @@ class Memory:
             embedding_function=self.ef,
         )
 
-        # Tracks the ChromaDB ID of the most recently saved exchange so that
-        # boost_last_exchange() can update its utility_score without a search.
-        self._last_exchange_id: str = ""
+        # Persistent pending-feedback file: survives process crashes.
+        # Stored next to the chroma_db folder (e.g. data/last_exchange.json).
+        _data_dir = os.path.dirname(os.path.abspath(persist_dir))
+        self._pending_file = os.path.join(_data_dir, "last_exchange.json")
+
+        # Restore ID from disk so boost_last_exchange() works after a restart.
+        self._last_exchange_id: str = self._load_pending_id()
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
@@ -61,6 +67,7 @@ class Memory:
             }],
         )
         self._last_exchange_id = entry_id
+        self._save_pending_id(entry_id)
 
     def boost_last_exchange(self):
         """
@@ -68,11 +75,14 @@ class Memory:
         Called when the user confirms an answer was correct (Enter in feedback loop).
         ChromaDB update replaces metadata entirely, so we fetch first to preserve
         existing fields (session, timestamp) before writing back.
+        After a successful update the pending-feedback file is removed so the
+        same exchange cannot be double-boosted on the next restart.
         """
         if not self._last_exchange_id:
             return
         result = self.conversations.get(ids=[self._last_exchange_id])
         if not result["ids"]:
+            self._clear_pending_id()
             return
         meta = result["metadatas"][0]
         meta["utility_score"] = 5
@@ -80,6 +90,32 @@ class Memory:
             ids=[self._last_exchange_id],
             metadatas=[meta],
         )
+        self._clear_pending_id()
+
+    # ── Pending-feedback persistence ───────────────────────────────────────────
+
+    def _load_pending_id(self) -> str:
+        """Read last exchange ID from disk. Returns '' on missing/corrupt file."""
+        try:
+            with open(self._pending_file, "r", encoding="utf-8") as f:
+                return json.load(f).get("id", "")
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return ""
+
+    def _save_pending_id(self, entry_id: str):
+        """Atomically persist entry_id so it survives a process crash."""
+        tmp = self._pending_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": entry_id, "saved_at": datetime.now().isoformat()}, f)
+        os.replace(tmp, self._pending_file)
+
+    def _clear_pending_id(self):
+        """Remove the pending-feedback file after a successful boost (or if stale)."""
+        try:
+            os.remove(self._pending_file)
+        except FileNotFoundError:
+            pass
+        self._last_exchange_id = ""
 
     def search_conversations(self, query: str, n: int = 3) -> list[str]:
         count = self.conversations.count()

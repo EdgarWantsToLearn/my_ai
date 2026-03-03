@@ -179,12 +179,16 @@ def _get_encoder():
 def _count_tokens(text: str) -> int:
     """
     Count tokens using tiktoken (cl100k_base ≈ Claude's tokeniser).
-    Falls back to len(text) // 4 if tiktoken is not installed.
+    Falls back to len(text) // 3 if tiktoken is not installed (conservative
+    estimate — Python averages ~3.2 chars/token; // 4 under-estimates by ~20%).
     """
     enc = _get_encoder()
     if enc is not None:
         return len(enc.encode(text))
-    return max(1, len(text) // 4)
+    # Fallback when tiktoken is absent.
+    # Python code averages ~3.2 chars/token; using // 3 slightly over-estimates
+    # (safer than // 4 which under-estimates by ~20% and can cause API 400 errors).
+    return max(1, len(text) // 3)
 
 
 # ── Slot-based context pruner ──────────────────────────────────────────────────

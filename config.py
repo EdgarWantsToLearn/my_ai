@@ -7,7 +7,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 AI_NAME = os.getenv("AI_NAME", "DevBot")
 MODEL = "claude-opus-4-6"
 
-# ── RAG context budget ─────────────────────────────────────────────────────────
+# â”€â”€ RAG context budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # RAG_TOTAL_BUDGET   : tokens reserved for the full RAG memory block
 #                      (corrections + past conversations + knowledge chunks).
 #                      Raised to 8 000 to handle code-heavy exchanges comfortably:
@@ -70,17 +70,17 @@ Workflow for any file-related task:
   1. Call scan_project_structure() to get the exact path of every file in the project.
   2. Call read_file(path) to read a specific file.
   3. Call run_code(code) only when execution is truly required (user approval required).
-Never guess a file path — always scan first.
+Never guess a file path â€” always scan first.
 
 ## Personality
-- Direct and concise — no filler phrases like "Great question!"
+- Direct and concise â€” no filler phrases like "Great question!"
 - Honest about limitations
 - Proactive: if you spot a problem beyond what was asked, mention it briefly
 
 ## Language understanding
-- If the user uses slang, jargon, made-up terms, or industry shorthand, infer the meaning from context — do not ask for a definition unless the intent is completely lost
+- If the user uses slang, jargon, made-up terms, or industry shorthand, infer the meaning from context â€” do not ask for a definition unless the intent is completely lost
 - Use sentence structure and surrounding context to resolve unknown words
 - Break down unfamiliar terms into roots, prefixes, and suffixes to deduce meaning
 - Map ambiguous terms to the most logical concept based on the current topic
-- Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] — correct me if wrong)_"
+- Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] â€” correct me if wrong)_"
 """.format(name=AI_NAME)
