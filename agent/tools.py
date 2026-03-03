@@ -57,6 +57,17 @@ PROJECT_ROOT = os.path.realpath(
     os.path.join(os.path.dirname(__file__), "..")  # agent/ -> my_ai/
 )
 
+# Source files that must never be silently overwritten.
+# write_file will always create a .bak backup before touching these.
+_PROTECTED_FILES: frozenset[str] = frozenset({
+    os.path.realpath(os.path.join(PROJECT_ROOT, "config.py")),
+    os.path.realpath(os.path.join(PROJECT_ROOT, "main.py")),
+    os.path.realpath(os.path.join(PROJECT_ROOT, "ingest.py")),
+    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "core.py")),
+    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "memory.py")),
+    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "tools.py")),
+})
+
 
 def _safe_path(raw_path: str) -> str | None:
     """
@@ -162,9 +173,17 @@ def write_file(path: str, content: str) -> dict:
     """
     Write content to a file inside PROJECT_ROOT (sandboxed).
 
-    - Creates the file if it does not exist.
-    - Overwrites the file if it already exists.
-    - Refuses any path outside PROJECT_ROOT (path traversal blocked by _safe_path).
+    Behaviour
+    ---------
+    - New file          : created directly, no backup needed.
+    - Existing file     : a .bak copy is made before overwriting (always).
+    - Protected source  : files in _PROTECTED_FILES always get a .bak backup,
+                          even if the caller is the agent itself.  This ensures
+                          config.py / core.py / memory.py / tools.py / main.py
+                          can be recovered after an erroneous write.
+
+    The .bak file is written atomically (write to .bak then rename) to avoid
+    a half-written backup if the process is interrupted.
 
     DANGEROUS: every call requires explicit human approval via SecurityManager.
     """
@@ -177,11 +196,37 @@ def write_file(path: str, content: str) -> dict:
                 f"Only paths inside '{PROJECT_ROOT}' are allowed."
             ),
         }
+
+    bak_path = None
     try:
         os.makedirs(os.path.dirname(safe), exist_ok=True)
+
+        # ── Backup existing file ───────────────────────────────────────────────
+        if os.path.isfile(safe):
+            bak_path = safe + ".bak"
+            # Write to a temp name first, then rename — atomic on most OSes.
+            tmp_bak = bak_path + ".tmp"
+            with open(safe, "r", encoding="utf-8") as src, \
+                 open(tmp_bak, "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+            os.replace(tmp_bak, bak_path)
+
+        # ── Write new content ──────────────────────────────────────────────────
         with open(safe, "w", encoding="utf-8") as f:
             f.write(content)
-        return {"success": True, "path": safe, "bytes_written": len(content.encode("utf-8"))}
+
+        result = {
+            "success": True,
+            "path": safe,
+            "bytes_written": len(content.encode("utf-8")),
+        }
+        if bak_path:
+            result["backup"] = bak_path
+        if safe in _PROTECTED_FILES and bak_path is None:
+            # File was protected but did not exist yet — note it for the caller.
+            result["note"] = "Protected source file created for the first time (no backup needed)."
+        return result
+
     except Exception as e:
         return {"success": False, "error": str(e)}
 
