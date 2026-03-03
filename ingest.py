@@ -11,7 +11,6 @@ Usage:
 import sys
 import os
 import re
-import hashlib
 import requests
 from pypdf import PdfReader
 from bs4 import BeautifulSoup
@@ -19,13 +18,6 @@ from agent.memory import Memory
 from rich.console import Console
 
 console = Console(highlight=False)
-
-
-# ── Deduplication ──────────────────────────────────────────────────────────────
-
-def _md5(text: str) -> str:
-    """Return the MD5 hex digest of the raw content string."""
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
 # ── Readers ────────────────────────────────────────────────────────────────────
@@ -68,20 +60,29 @@ def read_url(url: str) -> tuple[str, str]:
     return text, title
 
 
-# ── Chunk-level deduplication ──────────────────────────────────────────────────
+# ── Chunk-level deduplication (vector similarity) ──────────────────────────────
 
 def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int, int]:
     """
-    Store each chunk only if its MD5 hash is not already in ChromaDB.
+    Store each chunk only if no semantically near-identical chunk already exists
+    in the knowledge collection (cosine similarity < 95%).
+
+    Near-duplicate found  → update the existing chunk's timestamp and skip insertion.
+    No near-duplicate     → insert as a new chunk.
+
+    This approach handles minor edits (comment changes, whitespace tweaks) without
+    duplicating content, unlike MD5 which would treat any edit as a new chunk.
+
     Returns (added, skipped) counts.
     """
     added = skipped = 0
     for i, chunk in enumerate(chunks):
-        chunk_hash = _md5(chunk)
-        if memory.is_chunk_known(chunk_hash):
+        existing_id = memory.find_similar_chunk(chunk)
+        if existing_id is not None:
+            memory.update_chunk_timestamp(existing_id)
             skipped += 1
         else:
-            memory.add_chunk(chunk, source=source, chunk_index=i, chunk_hash=chunk_hash)
+            memory.add_chunk(chunk, source=source, chunk_index=i)
             added += 1
     return added, skipped
 

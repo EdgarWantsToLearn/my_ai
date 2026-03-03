@@ -16,6 +16,11 @@ import uuid
 _SUMMARY_Q_WORDS = 40
 _SUMMARY_A_WORDS = 100
 
+# Similarity threshold for near-duplicate detection in the knowledge base.
+# ChromaDB returns squared L2 distance for unit-norm embeddings (all-MiniLM-L6-v2).
+# squared_L2 = 2 * (1 - cosine_similarity)  →  0.10 ≈ cosine_sim ≥ 0.95
+_NEAR_DUPLICATE_THRESHOLD = 0.10
+
 
 class Memory:
     def __init__(self, persist_dir: str = "data/chroma_db"):
@@ -134,12 +139,16 @@ class Memory:
         results = self.knowledge.get(where={"content_hash": chunk_hash})
         return len(results["ids"]) > 0
 
-    def add_chunk(self, text: str, source: str, chunk_index: int, chunk_hash: str):
-        """Add a single pre-hashed chunk to the knowledge base."""
+    def add_chunk(self, text: str, source: str, chunk_index: int):
+        """Add a single chunk to the knowledge base with a timestamp."""
         self.knowledge.add(
             documents=[text],
             ids=[str(uuid.uuid4())],
-            metadatas=[{"source": source, "chunk": chunk_index, "content_hash": chunk_hash}],
+            metadatas=[{
+                "source": source,
+                "chunk": chunk_index,
+                "timestamp": datetime.now().isoformat(),
+            }],
         )
 
     def search_knowledge(self, query: str, n: int = 3) -> list[str]:
@@ -218,6 +227,50 @@ class Memory:
             ids=[str(uuid.uuid4())],
             metadatas=[{"source": "user_validated", "timestamp": datetime.now().isoformat()}],
         )
+
+    # ── Near-duplicate detection ───────────────────────────────────────────────
+
+    def find_similar_chunk(
+        self,
+        text: str,
+        threshold: float = _NEAR_DUPLICATE_THRESHOLD,
+    ) -> str | None:
+        """
+        Search the knowledge collection for a chunk whose embedding is very
+        close to text.
+
+        Returns the ChromaDB ID of the nearest neighbour if its distance is
+        below threshold, otherwise None.
+
+        Threshold rationale (all-MiniLM-L6-v2, squared L2 space):
+          squared_L2 = 2 * (1 - cosine_similarity)
+          threshold=0.10  →  cosine_similarity ≥ 0.95  (near-duplicate)
+        """
+        if self.knowledge.count() == 0:
+            return None
+        results = self.knowledge.query(
+            query_texts=[text],
+            n_results=1,
+            include=["distances"],
+        )
+        if not results["ids"] or not results["ids"][0]:
+            return None
+        distance = results["distances"][0][0]
+        return results["ids"][0][0] if distance < threshold else None
+
+    def update_chunk_timestamp(self, chunk_id: str):
+        """
+        Refresh the timestamp of an existing knowledge chunk.
+        Called when a near-duplicate is detected during ingestion — marks the
+        chunk as recently seen without re-inserting identical content.
+        ChromaDB update() replaces metadata entirely, so we fetch first.
+        """
+        result = self.knowledge.get(ids=[chunk_id], include=["metadatas"])
+        if not result["ids"]:
+            return
+        meta = result["metadatas"][0]
+        meta["timestamp"] = datetime.now().isoformat()
+        self.knowledge.update(ids=[chunk_id], metadatas=[meta])
 
     # ── Summarisation ──────────────────────────────────────────────────────────
 
