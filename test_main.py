@@ -1,147 +1,389 @@
 """
-Mock mode — test the full AI experience without an API key.
-Simulates real responses and tests memory + feedback loop.
-Usage: python test_main.py
+Unit tests for agent/core.py — CodingAgent autonomous execution.
+
+All Anthropic API calls, ChromaDB access, and plan-file I/O are mocked so
+the suite runs without credentials, network access, or local services.
+
+Coverage
+--------
+1. run_task() returns TaskOutcome(reason='done') for a plain text response.
+2. The agentic loop executes a tool call and re-prompts the model.
+3. finish_task() stops the loop without a second API call.
+4. request_input() pauses the loop; continue_with() resumes it.
+5. The circuit breaker fires after MAX_AUTONOMOUS_STEPS consecutive tool calls.
+
+Usage: python -m pytest test_main.py -v
+       python -m unittest test_main -v
 """
 
-import re
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.prompt import Prompt
-from agent.memory import Memory
-from config import AI_NAME
+import unittest
+from unittest.mock import MagicMock, patch
 
-console = Console()
-
-MOCK_RESPONSES = [
-    # ── Casual conversation ──────────────────────────────────────────────────
-    ("how are you|how are ya|how r u|how's it|how is it|ça va|comment vas",
-     "Doing great, thanks for asking! I'm your coding AI — ready to help with any code, bug, or technical question."),
-    ("what('s| is) your name|who are you|introduce yourself",
-     "I'm DevBot, your personal coding AI. I specialize in Python, JavaScript, debugging, and software architecture. What are you working on?"),
-    ("what can you do|help|capabilities|what do you know",
-     "I can help you with:\n- Writing and reviewing code (Python, JS, SQL, and more)\n- Debugging errors and explaining root causes\n- Explaining concepts and best practices\n- Answering architecture and design questions\n\nJust ask!"),
-    ("thank|thanks|merci|thx",
-     "You're welcome! Let me know if you need anything else."),
-    ("good morning|good evening|good afternoon|good night|bonsoir|bonjour",
-     "Hey! Ready to code? What are we working on today?"),
-    (r"\bok\b|okay|got it|understood|alright|cool|nice|great",
-     "Got it. What's next?"),
-    ("bye|goodbye|see you|ciao|au revoir",
-     "Goodbye! Your progress has been saved to memory. See you next time."),
-    (r"\byes\b|yeah|yep|yup|oui",
-     "Great, let's do it. What do you need?"),
-    (r"\bno\b|nope|\bnon\b",
-     "No problem. What would you like to do instead?"),
-
-    # ── Coding topics (more specific patterns first) ──────────────────────────
-    ("hello|hi|hey|bonjour",     "Hello! I'm your coding AI in mock mode. Ask me anything!"),
-    ("python.*(list|array)|list.*(python)",
-     "```python\nmy_list = [1, 2, 3]\nmy_list.append(4)\nmy_list.reverse()\nsorted_list = sorted(my_list)\n```"),
-    ("python",                   "```python\ndef greet(name):\n    return f'Hello, {name}!'\n```\nPython is great for AI and automation."),
-    ("javascript|js",            "```javascript\nconst greet = (name) => `Hello, ${name}!`;\nconsole.log(greet('World'));\n```"),
-    ("bug|error|fix|debug",      "To debug: check the error message, isolate the failing line, add print statements, then fix the root cause."),
-    ("loop|for|while",           "```python\n# For loop\nfor i in range(10):\n    print(i)\n\n# While loop\nwhile condition:\n    do_something()\n```"),
-    ("function|def|method",      "```python\ndef my_function(param1, param2):\n    \"\"\"Docstring explains what it does.\"\"\"\n    return param1 + param2\n```"),
-    ("list|array",               "```python\nmy_list = [1, 2, 3]\nmy_list.append(4)\nmy_list.reverse()\nsorted_list = sorted(my_list)\n```"),
-    ("database|db|chroma",       "ChromaDB stores your data as vectors locally. It enables semantic search — finding content by meaning, not just keywords."),
-    ("memory",                   "Memory is working! Every exchange is saved to ChromaDB and retrieved automatically next time you ask something similar."),
-    ("api|key|anthropic",        "Once you add your Anthropic API key to `.env`, the real AI activates. Everything else is already ready."),
-    ("test",                     "Conversation loop: OK\nMemory saves to ChromaDB: OK\nFeedback loop: OK\nReady for real API key: OK"),
-]
+from agent.core import CodingAgent, TaskOutcome
+from config import MAX_AUTONOMOUS_STEPS
 
 
-def mock_response(user_input: str) -> str:
-    lower = user_input.lower()
-    for pattern, response in MOCK_RESPONSES:
-        if re.search(pattern, lower):
-            return response
-    return f'[Mock] You said: "{user_input}". In real mode, the AI would give a full answer. Add your API key to activate it!'
+# ── Mock response factories ─────────────────────────────────────────────────────
+
+def _text_response(text: str = "Hello!") -> MagicMock:
+    """Simulate a model response with a single text block (stop_reason='end_turn')."""
+    block = MagicMock()
+    block.type = "text"
+    block.text = text
+    response = MagicMock()
+    response.stop_reason = "end_turn"
+    response.content = [block]
+    return response
 
 
-def ask_feedback(memory: Memory, question: str, answer: str):
-    """Feedback loop — user validates or corrects the answer."""
-    try:
-        feedback = Prompt.ask(
-            "[dim]Was this correct? [Enter=yes / n=wrong / type a correction][/dim]",
-            default=""
-        ).strip()
-
-        if feedback == "":
-            memory.save_positive_feedback(question, answer)
-            console.print("[dim]Noted as correct.[/dim]")
-        elif feedback.lower() == "n":
-            console.print("[dim]Noted as wrong.[/dim]")
-        else:
-            memory.save_correction(question, answer, feedback)
-            console.print("[dim]Correction saved. I will remember this.[/dim]")
-    except (KeyboardInterrupt, EOFError):
-        pass
+def _tool_response(tool_id: str, name: str, input_: dict) -> MagicMock:
+    """Simulate a model response with a single tool_use block (stop_reason='tool_use')."""
+    block = MagicMock()
+    block.type = "tool_use"
+    block.id = tool_id
+    block.name = name
+    block.input = input_
+    response = MagicMock()
+    response.stop_reason = "tool_use"
+    response.content = [block]
+    return response
 
 
-def print_welcome():
-    console.print(Panel(
-        f"[bold yellow]{AI_NAME} - MOCK MODE[/bold yellow]\n"
-        "[dim]No API key needed. Testing memory + feedback loop.[/dim]\n"
-        "[dim]Commands: 'reset' | 'stats' | 'exit'[/dim]",
-        border_style="yellow",
-    ))
+def _multi_tool_response(tools: list) -> MagicMock:
+    """
+    Simulate a model response with multiple tool_use blocks.
+
+    tools: list of (tool_id, name, input_dict) triples.
+    """
+    blocks = []
+    for tool_id, name, input_ in tools:
+        block = MagicMock()
+        block.type = "tool_use"
+        block.id = tool_id
+        block.name = name
+        block.input = input_
+        blocks.append(block)
+    response = MagicMock()
+    response.stop_reason = "tool_use"
+    response.content = blocks
+    return response
 
 
-def main():
-    print_welcome()
-    memory = Memory()
-    history_count = 0
+# ── Base test class ─────────────────────────────────────────────────────────────
 
-    while True:
-        try:
-            user_input = Prompt.ask("\n[bold green]You[/bold green]").strip()
-        except (KeyboardInterrupt, EOFError):
-            console.print("\n[dim]Goodbye.[/dim]")
-            break
+class AgentTestBase(unittest.TestCase):
+    """
+    Patches three external dependencies before each test:
 
-        if not user_input:
-            continue
+      agent.core.Memory            — no ChromaDB / filesystem access
+      agent.core.load_plan         — no data/active_plan.json access
+      agent.core._call_with_retry  — no Anthropic API calls
+      agent.core.security          — no real tool execution
+    """
 
-        if user_input.lower() == "exit":
-            console.print("[dim]Goodbye.[/dim]")
-            break
+    def setUp(self):
+        # ── Memory (ChromaDB) ──────────────────────────────────────────────────
+        self.memory_patcher = patch("agent.core.Memory")
+        MockMemory = self.memory_patcher.start()
+        self.mock_memory = MagicMock()
+        MockMemory.return_value = self.mock_memory
+        self.mock_memory.search_corrections.return_value = []
+        self.mock_memory.search_knowledge.return_value = []
+        self.mock_memory.search_conversations.return_value = []
+        self.mock_memory.stats.return_value = {
+            "conversations": 0,
+            "knowledge_chunks": 0,
+            "corrections": 0,
+        }
 
-        if user_input.lower() == "reset":
-            history_count = 0
-            console.print("[dim]Session cleared. Long-term memory kept.[/dim]")
-            continue
+        # ── Plan file ─────────────────────────────────────────────────────────
+        self.plan_patcher = patch("agent.core.load_plan")
+        self.mock_load_plan = self.plan_patcher.start()
 
-        if user_input.lower() == "stats":
-            stats = memory.stats()
-            console.print(
-                f"[dim]Conversations: {stats['conversations']} | "
-                f"Knowledge: {stats['knowledge_chunks']} | "
-                f"Corrections: {stats['corrections']}[/dim]"
+        # ── Anthropic API ─────────────────────────────────────────────────────
+        # Patching _call_with_retry lets us control every API response while
+        # skipping retry delays entirely.
+        self.api_patcher = patch("agent.core._call_with_retry")
+        self.mock_api = self.api_patcher.start()
+
+        # ── Security / tool execution ─────────────────────────────────────────
+        self.security_patcher = patch("agent.core.security")
+        self.mock_security = self.security_patcher.start()
+
+        self.agent = CodingAgent()
+
+    def tearDown(self):
+        self.memory_patcher.stop()
+        self.plan_patcher.stop()
+        self.api_patcher.stop()
+        self.security_patcher.stop()
+
+
+# ── Test 1: Simple text response ────────────────────────────────────────────────
+
+class TestSimpleTextResponse(AgentTestBase):
+    """
+    When the model replies with a plain text message (no tool calls),
+    run_task() must return immediately with reason='done'.
+    """
+
+    def test_returns_done_with_model_text(self):
+        self.mock_api.side_effect = [_text_response("The answer is 42.")]
+
+        outcome = self.agent.run_task("What is the answer?")
+
+        self.assertIsInstance(outcome, TaskOutcome)
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual(outcome.response, "The answer is 42.")
+
+    def test_api_called_exactly_once(self):
+        self.mock_api.side_effect = [_text_response("Hello!")]
+
+        self.agent.run_task("Hi")
+
+        # chat() makes one API call; no _continue() needed when there are no tools.
+        self.assertEqual(self.mock_api.call_count, 1)
+
+    def test_no_tool_calls_made(self):
+        self.mock_api.side_effect = [_text_response("Here is the answer.")]
+
+        self.agent.run_task("Explain recursion.")
+
+        self.mock_security.call.assert_not_called()
+
+
+# ── Test 2: Tool call followed by final response ─────────────────────────────────
+
+class TestAgenticLoopToolCall(AgentTestBase):
+    """
+    When the model issues a tool call, _agentic_loop must:
+      1. Execute the tool via security.call.
+      2. Inject the tool_result into history.
+      3. Call _continue() to re-prompt the model.
+      4. Return the final response.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # First API call: model wants to read a file.
+        # Second API call: model gives the final answer after seeing the result.
+        self.mock_api.side_effect = [
+            _tool_response("tu_1", "read_file", {"path": "main.py"}),
+            _text_response("The file contains the main entry point."),
+        ]
+        self.mock_security.call.return_value = {
+            "success": True,
+            "content": "# main.py\nif __name__ == '__main__': ...",
+        }
+
+    def test_returns_done_with_final_text(self):
+        outcome = self.agent.run_task("Read main.py and summarise it.")
+
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual(outcome.response, "The file contains the main entry point.")
+
+    def test_api_called_twice(self):
+        self.agent.run_task("Read main.py and summarise it.")
+
+        # chat() + one _continue() after injecting the tool result.
+        self.assertEqual(self.mock_api.call_count, 2)
+
+    def test_tool_executed_with_correct_arguments(self):
+        self.agent.run_task("Read main.py and summarise it.")
+
+        self.mock_security.call.assert_called_once_with("read_file", path="main.py")
+
+    def test_tool_result_injected_into_history(self):
+        self.agent.run_task("Read main.py and summarise it.")
+
+        # History: [user, assistant(tool_use), user(tool_result), assistant(text)]
+        roles = [turn["role"] for turn in self.agent.history]
+        self.assertEqual(roles, ["user", "assistant", "user", "assistant"])
+
+        # The third history entry must be the tool_result user turn.
+        tool_result_turn = self.agent.history[2]["content"]
+        self.assertIsInstance(tool_result_turn, list)
+        self.assertEqual(tool_result_turn[0]["type"], "tool_result")
+        self.assertEqual(tool_result_turn[0]["tool_use_id"], "tu_1")
+
+
+# ── Test 3: finish_task stops the loop ──────────────────────────────────────────
+
+class TestFinishTaskStopsLoop(AgentTestBase):
+    """
+    When finish_task is called, _agentic_loop must return immediately
+    with reason='done' and the provided summary — without a second API call.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.mock_api.side_effect = [
+            _tool_response("tu_2", "finish_task", {"summary": "All steps completed."}),
+        ]
+        self.mock_security.call.return_value = {
+            "success": True,
+            "done": True,
+            "summary": "All steps completed.",
+        }
+
+    def test_returns_done_with_finish_summary(self):
+        outcome = self.agent.run_task("Do the task.")
+
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual(outcome.response, "All steps completed.")
+
+    def test_no_second_api_call_after_finish_task(self):
+        self.agent.run_task("Do the task.")
+
+        # Only chat() is called — no _continue() because finish_task exits first.
+        self.assertEqual(self.mock_api.call_count, 1)
+
+    def test_finish_task_tool_was_executed(self):
+        self.agent.run_task("Do the task.")
+
+        self.mock_security.call.assert_called_once_with("finish_task", summary="All steps completed.")
+
+
+# ── Test 4: request_input pauses; continue_with resumes ─────────────────────────
+
+class TestRequestInputAndContinueWith(AgentTestBase):
+    """
+    request_input must pause the loop and buffer the tool_result.
+    continue_with must drain the buffer, combine it with the human reply
+    in one user turn, and resume autonomous execution.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # Phase 1: model asks a clarifying question via request_input.
+        # Phase 2: after the human replies, model gives a final answer.
+        self.mock_api.side_effect = [
+            _tool_response(
+                "tu_3", "request_input",
+                {"question": "Which file should I read?"}
+            ),
+            _text_response("Got it, reading config.py now."),
+        ]
+        self.mock_security.call.return_value = {
+            "success": True,
+            "needs_input": True,
+            "question": "Which file should I read?",
+        }
+
+    def test_run_task_pauses_with_needs_input(self):
+        outcome = self.agent.run_task("Analyse the project.")
+
+        self.assertEqual(outcome.reason, "needs_input")
+        self.assertEqual(outcome.question, "Which file should I read?")
+
+    def test_pending_tool_outputs_buffered(self):
+        self.agent.run_task("Analyse the project.")
+
+        # One tool_result dict must be buffered for continue_with().
+        self.assertEqual(len(self.agent._pending_tool_outputs), 1)
+        self.assertEqual(self.agent._pending_tool_outputs[0]["type"], "tool_result")
+        self.assertEqual(self.agent._pending_tool_outputs[0]["tool_use_id"], "tu_3")
+
+    def test_continue_with_resumes_and_returns_done(self):
+        self.agent.run_task("Analyse the project.")
+
+        outcome = self.agent.continue_with("Read config.py please.")
+
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual(outcome.response, "Got it, reading config.py now.")
+
+    def test_pending_buffer_drained_after_continue_with(self):
+        self.agent.run_task("Analyse the project.")
+        self.agent.continue_with("Read config.py please.")
+
+        self.assertEqual(self.agent._pending_tool_outputs, [])
+
+    def test_circuit_breaker_reset_after_human_intervenes(self):
+        self.agent.run_task("Analyse the project.")
+        self.agent.continue_with("Read config.py please.")
+
+        self.assertEqual(self.agent._autonomous_steps, 0)
+
+    def test_combined_user_turn_contains_tool_result_and_reply(self):
+        self.agent.run_task("Analyse the project.")
+        self.agent.continue_with("Read config.py please.")
+
+        # History: [user, assistant(tool_use), user(tool_result+text), assistant(text)]
+        combined_turn = self.agent.history[2]["content"]
+        types = [item["type"] for item in combined_turn]
+        self.assertIn("tool_result", types)
+        self.assertIn("text", types)
+
+
+# ── Test 5: Circuit breaker ─────────────────────────────────────────────────────
+
+class TestCircuitBreaker(AgentTestBase):
+    """
+    When the number of consecutive individual tool calls exceeds
+    MAX_AUTONOMOUS_STEPS, _agentic_loop must return reason='circuit_breaker'
+    without calling finish_task or request_input.
+    """
+
+    def test_circuit_breaker_fires_after_limit(self):
+        # Use a tiny limit so the test doesn't need many iterations.
+        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+            # Every API call returns a tool_use block — the loop never escapes.
+            self.mock_api.return_value = _tool_response(
+                "tu_loop", "run_code", {"code": "print('hello')"}
             )
-            continue
+            self.mock_security.call.return_value = {
+                "success": True,
+                "output": "hello",
+            }
 
-        # Check corrections first (highest priority)
-        corrections = memory.search_corrections(user_input, n=1)
-        if corrections:
-            console.print(f"[dim]Found {len(corrections)} relevant correction(s) in memory[/dim]")
+            outcome = self.agent.run_task("Loop forever.")
 
-        # Check past conversations
-        past = memory.search_conversations(user_input, n=2)
-        if past:
-            console.print(f"[dim]Found {len(past)} relevant past exchange(s)[/dim]")
+        self.assertEqual(outcome.reason, "circuit_breaker")
 
-        response = mock_response(user_input)
-        memory.save_exchange(user_input, response)
-        history_count += 1
+    def test_autonomous_steps_counter_exceeds_limit(self):
+        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+            self.mock_api.return_value = _tool_response(
+                "tu_loop", "run_code", {"code": "x = 1"}
+            )
+            self.mock_security.call.return_value = {"success": True, "output": ""}
 
-        console.print(f"\n[bold yellow]{AI_NAME} (mock)[/bold yellow]")
-        console.print(Markdown(response))
-        console.print(f"[dim]({history_count} this session | {memory.stats()['conversations']} total)[/dim]")
+            self.agent.run_task("Loop forever.")
 
-        ask_feedback(memory, user_input, response)
+        self.assertGreater(self.agent._autonomous_steps, 2)
+
+    def test_circuit_breaker_counts_multi_block_responses(self):
+        """
+        A response with N tool_use blocks consumes N steps at once.
+        A two-block response must saturate a limit of 1 on the first iteration.
+        """
+        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 1):
+            self.mock_api.return_value = _multi_tool_response([
+                ("tu_a", "read_file", {"path": "a.py"}),
+                ("tu_b", "read_file", {"path": "b.py"}),
+            ])
+            self.mock_security.call.return_value = {"success": True, "content": ""}
+
+            outcome = self.agent.run_task("Read two files at once.")
+
+        self.assertEqual(outcome.reason, "circuit_breaker")
+        # Both blocks counted: _autonomous_steps == 2 > 1.
+        self.assertEqual(self.agent._autonomous_steps, 2)
+
+    def test_circuit_breaker_resets_on_new_run_task(self):
+        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+            self.mock_api.return_value = _tool_response(
+                "tu_loop", "run_code", {"code": "x = 1"}
+            )
+            self.mock_security.call.return_value = {"success": True, "output": ""}
+            self.agent.run_task("Loop forever.")
+
+        # After circuit breaker fires, starting a fresh task resets the counter.
+        self.mock_api.side_effect = [_text_response("Fresh start.")]
+        outcome = self.agent.run_task("New task.")
+
+        self.assertEqual(self.agent._autonomous_steps, 0)
+        self.assertEqual(outcome.reason, "done")
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main(verbosity=2)

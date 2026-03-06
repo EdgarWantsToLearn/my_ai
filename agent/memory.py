@@ -223,11 +223,11 @@ class Memory:
         self.corrections.add(
             documents=[doc],
             ids=[str(uuid.uuid4())],
-            metadatas={
+            metadatas=[{
                 "question": question,
                 "timestamp": datetime.now().isoformat(),
                 "type": "user_correction",
-            },
+            }],
         )
 
     def search_corrections(self, query: str, n: int = 2) -> list[str]:

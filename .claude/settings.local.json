@@ -27,7 +27,8 @@
       "Bash(python -c \"import docx; print\\(''ok''\\)\")",
       "Bash(python _build_docx.py)",
       "Bash(python -:*)",
-      "Bash(python -c \"from agent.memory import Memory; print\\(''Import OK''\\)\")"
+      "Bash(python -c \"from agent.memory import Memory; print\\(''Import OK''\\)\")",
+      "Bash(python:*)"
     ]
   }
 }

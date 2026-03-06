@@ -9,15 +9,10 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt
-from agent.core import CodingAgent, extract_python_code
-from agent.tools import security
+from agent.core import CodingAgent
 from agent.memory import Memory
-from config import AI_NAME
-from ingest import ingest_file, ingest_url
-
-# Max number of times the agent may auto-correct its own failing code
-# before the error is surfaced to the user.
-_MAX_AUTOFIX = 2
+from config import AI_NAME, MAX_AUTONOMOUS_STEPS
+from ingest import ingest_file, ingest_url, _SUPPORTED_EXTS
 
 # Number of results to show when searching for chunks to forget.
 _FORGET_SHOW = 5
@@ -71,10 +66,10 @@ def handle_learn(arg: str, memory: Memory):
         files = [
             os.path.join(target, f)
             for f in os.listdir(target)
-            if f.endswith(".txt") or f.endswith(".pdf")
+            if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
         ]
         if not files:
-            console.print(f"[yellow]No .txt or .pdf files found in {target}[/yellow]")
+            console.print(f"[yellow]No supported files found in {target}[/yellow]")
             return
         for path in sorted(files):
             ingest_file(path, memory)
@@ -165,131 +160,166 @@ def handle_forget(keyword: str, memory: Memory):
     console.print(f"[green]Deleted {total} entries matching '{keyword}'.[/green]")
 
 
+def _render_tool_result(tool_name: str, result: dict) -> None:
+    """Render a single tool result as a Rich Panel."""
+    text = (
+        result.get("output")      # run_code
+        or result.get("content")  # read_file
+        or result.get("tree")     # scan_project_structure
+        or result.get("summary")  # finish_task
+        or result.get("error")    # any failure
+        or ""
+    )
+    if isinstance(result.get("files"), list):
+        text = "\n".join(
+            f"{'[DIR] ' if f['type'] == 'dir' else ''}{f['name']}"
+            for f in result["files"]
+        )
+    text    = text.strip()
+    success = result.get("success", True)
+    border  = "green" if success else "red"
+    title   = f"[{tool_name}]" + ("" if success else " ✗ failed")
+    if text:
+        console.print(Panel(text, title=title, border_style=border))
+    else:
+        console.print(f"[dim][{tool_name}] → {'ok' if success else 'failed'}[/dim]")
+
+
 def main():
     print_welcome()
     agent = CodingAgent()
 
+    # ── Event-loop state ────────────────────────────────────────────────────────
+    # pending_input : text to feed into run_task / continue_with on the next
+    #                 iteration.  None means we must block for user input.
+    # is_continuation : True while mid-task after a request_input pause — the
+    #                   next user input resumes the task via continue_with()
+    #                   rather than starting a fresh one via run_task().
+    pending_input:   str | None = None
+    is_continuation: bool       = False
+
     while True:
-        try:
-            user_input = Prompt.ask("\n[bold green]You[/bold green]").strip()
-        except (KeyboardInterrupt, EOFError):
-            console.print("\n[dim]Goodbye.[/dim]")
-            break
 
-        if not user_input:
-            continue
+        # ── Acquire input (only blocks when we actually need it) ────────────────
+        if pending_input is None:
+            try:
+                prompt = (
+                    "\n[bold yellow]Reply[/bold yellow]"
+                    if is_continuation
+                    else "\n[bold green]You[/bold green]"
+                )
+                pending_input = Prompt.ask(prompt).strip()
+            except (KeyboardInterrupt, EOFError):
+                console.print("\n[dim]Goodbye.[/dim]")
+                break
 
-        if user_input.lower() == "exit":
-            console.print("[dim]Goodbye.[/dim]")
-            break
+            if not pending_input:
+                continue
 
-        if user_input.lower() == "reset":
-            agent.reset()
-            console.print("[dim]Session cleared. Long-term memory kept.[/dim]")
-            continue
+            # Commands are only valid at the start of a fresh task.
+            if not is_continuation:
+                if pending_input.lower() == "exit":
+                    console.print("[dim]Goodbye.[/dim]")
+                    break
 
-        if user_input.lower() == "stats":
-            stats = agent.memory_stats()
-            console.print(f"[dim]Conversations: {stats['conversations']} | Knowledge: {stats['knowledge_chunks']} | Corrections: {stats['corrections']}[/dim]")
-            continue
-
-        if user_input.startswith("/learn"):
-            handle_learn(user_input[len("/learn"):].strip(), agent.memory)
-            continue
-
-        if user_input.startswith("/forget"):
-            handle_forget(user_input[len("/forget"):].strip(), agent.memory)
-            continue
-
-        console.print(f"\n[bold cyan]{AI_NAME}[/bold cyan]")
-        try:
-            response = agent.chat(user_input)
-            console.print(Markdown(response))
-            console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
-
-            # ── Auto-correction loop ────────────────────────────────────────
-            # For each attempt:
-            #   1. Run the code via SecurityManager (requires user y/n).
-            #   2. If execution fails  → feed stderr to agent → retry.
-            #   3. If execution passes → lint the code (SAFE, auto-run).
-            #   4. If lint has errors  → feed issues to agent → retry.
-            #   5. If lint passes      → done, break.
-            # Counter is shared across both error types (max _MAX_AUTOFIX total).
-            code = extract_python_code(response)
-            for attempt in range(1, _MAX_AUTOFIX + 1):
-                if code is None:
-                    break  # agent stopped providing code
-
-                # ── Step 1: Execute ─────────────────────────────────────────
-                run_result = security.call("run_code", code=code)
-
-                if "denied by user" in run_result.get("error", ""):
-                    break  # user said N — exit silently
-
-                if not run_result.get("success"):
-                    error = run_result.get("output") or run_result.get("error", "Unknown error")
-                    if attempt == _MAX_AUTOFIX:
-                        console.print(
-                            f"[red]Auto-correction: max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
-                            f"[dim]{error}[/dim]"
-                        )
-                        break
-                    console.print(
-                        f"[yellow]Execution error (attempt {attempt}/{_MAX_AUTOFIX}) — "
-                        "asking the agent to self-correct…[/yellow]"
-                    )
-                    response = agent.chat(
-                        f"The code failed with this error:\n```\n{error}\n```\nPlease fix it."
-                    )
-                    console.print(Markdown(response))
-                    console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
-                    code = extract_python_code(response)
+                if pending_input.lower() == "reset":
+                    agent.reset()
+                    is_continuation = False
+                    console.print("[dim]Session cleared. Long-term memory kept.[/dim]")
+                    pending_input = None
                     continue
 
-                # ── Step 2: Display output ──────────────────────────────────
-                exec_output = run_result.get("output", "").strip()
-                if exec_output:
-                    console.print(Panel(exec_output, title="Output", border_style="green"))
-
-                # ── Step 3: Lint ────────────────────────────────────────────
-                lint_result = security.call("lint_code", code=code)
-
-                if not lint_result.get("has_errors"):
-                    break  # execution OK + lint OK — done
-
-                lint_output = lint_result.get("output", "")
-                lint_tool   = lint_result.get("tool", "linter")
-                if attempt == _MAX_AUTOFIX:
+                if pending_input.lower() == "stats":
+                    stats = agent.memory_stats()
                     console.print(
-                        f"[red]Lint ({lint_tool}): max attempts ({_MAX_AUTOFIX}) reached.[/red]\n"
-                        f"[dim]{lint_output}[/dim]"
+                        f"[dim]Conversations: {stats['conversations']} | "
+                        f"Knowledge: {stats['knowledge_chunks']} | "
+                        f"Corrections: {stats['corrections']}[/dim]"
                     )
-                    break
-                console.print(
-                    f"[yellow]Code runs but has quality issues ({lint_tool}, "
-                    f"attempt {attempt}/{_MAX_AUTOFIX}) — asking the agent to fix…[/yellow]"
-                )
-                console.print(Panel(lint_output, title=f"Lint issues ({lint_tool})", border_style="yellow"))
-                response = agent.chat(
-                    f"Your code runs but the linter ({lint_tool}) reported these issues:\n"
-                    f"```\n{lint_output}\n```\nPlease fix the quality issues."
-                )
-                console.print(Markdown(response))
-                console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
-                code = extract_python_code(response)
-            # ── End auto-correction loop ────────────────────────────────────
+                    pending_input = None
+                    continue
 
-            ask_feedback(agent)
+                if pending_input.startswith("/learn"):
+                    handle_learn(pending_input[len("/learn"):].strip(), agent.memory)
+                    pending_input = None
+                    continue
+
+                if pending_input.startswith("/forget"):
+                    handle_forget(pending_input[len("/forget"):].strip(), agent.memory)
+                    pending_input = None
+                    continue
+
+        # ── Execute ─────────────────────────────────────────────────────────────
+        console.print(f"\n[bold cyan]{AI_NAME}[/bold cyan]")
+        try:
+            if is_continuation:
+                outcome = agent.continue_with(
+                    pending_input,
+                    on_tool_result=_render_tool_result,
+                )
+            else:
+                outcome = agent.run_task(
+                    pending_input,
+                    on_tool_result=_render_tool_result,
+                )
+
+            pending_input   = None   # consumed
+            is_continuation = False
+
+            console.print(Markdown(outcome.response))
+
+            if outcome.reason == "needs_input":
+                # AI paused mid-task — show its question, then loop back to
+                # collect the answer without asking feedback or resetting state.
+                console.print(Panel(
+                    outcome.question,
+                    title="[yellow]Agent needs clarification[/yellow]",
+                    border_style="yellow",
+                ))
+                is_continuation = True
+                # pending_input stays None → top of loop will Prompt.ask()
+
+            elif outcome.reason == "circuit_breaker":
+                # Agent made MAX_AUTONOMOUS_STEPS tool calls without completing
+                # the task or asking for input — it is stuck in a loop.
+                # Clear short-term history so the next task starts clean.
+                console.print(Panel(
+                    f"Circuit Breaker Triggered: AI stuck in a loop.\n\n"
+                    f"The agent executed {MAX_AUTONOMOUS_STEPS} consecutive tool calls "
+                    f"without calling finish_task or request_input.\n"
+                    f"Session history has been cleared. Please describe what to do next.",
+                    title="[bold red]Circuit Breaker[/bold red]",
+                    border_style="red",
+                ))
+                agent.reset()
+                # is_continuation=False, pending_input=None → awaits fresh input
+
+            else:
+                # "done" or "limit_reached" — task complete.
+                console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
+                ask_feedback(agent)
+                # is_continuation=False, pending_input=None → asks for next task
+
         except anthropic.AuthenticationError:
             console.print("[bold red]Authentication failed.[/bold red] Check your ANTHROPIC_API_KEY in .env")
+            is_continuation = False
+            pending_input   = None
         except anthropic.RateLimitError:
             console.print("[bold red]Rate limit exhausted after all retries.[/bold red] Wait a moment and try again.")
+            is_continuation = False
+            pending_input   = None
         except anthropic.InternalServerError as e:
             console.print(f"[bold red]Anthropic server error ({e.status_code}) after all retries.[/bold red] Try again shortly.")
+            is_continuation = False
+            pending_input   = None
         except anthropic.APIConnectionError:
             console.print("[bold red]Connection failed after all retries.[/bold red] Check your internet connection.")
+            is_continuation = False
+            pending_input   = None
         except Exception as e:
             console.print(f"[bold red]Unexpected error:[/bold red] {e}")
+            is_continuation = False
+            pending_input   = None
 
 
 if __name__ == "__main__":

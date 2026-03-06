@@ -12,13 +12,28 @@ Direct calls to tool functions are for testing only.
       │
       ├─ 1. Unknown tool?        → rejected immediately
       ├─ 2. Path argument?       → _safe_path() pre-flight before any logic runs
-      ├─ 3. DANGEROUS tool?      → human y/n prompt, abort if denied
+      ├─ 3. DANGEROUS tool?      → if AUTO_RUN_DANGEROUS_TOOLS: log & execute
+      │                            else: human y/n prompt, abort if denied
       └─ 4. Execute tool function
 
 Tool classification
 -------------------
   SAFE      scan_project_structure, lint_code, list_files, read_file — sandboxed, read-only; run automatically
-  DANGEROUS run_code               — executes arbitrary code; always needs approval
+            finish_task    — explicit task-completion signal; no side-effects
+            request_input  — mid-task human-clarification signal; no side-effects
+            update_plan    — persists the agent's active task plan to disk (data/active_plan.json) atomically
+  DANGEROUS run_code  — executes inside an ephemeral Docker container (--rm, --network=none,
+                         no mounts, --pids-limit 64); autonomous when AUTO_RUN_DANGEROUS_TOOLS=True
+            write_file — writes files; autonomous when AUTO_RUN_DANGEROUS_TOOLS=True; always .bak before overwrite
+
+Docker sandbox (run_code)
+-------------------------
+  Image   : python:3.11-alpine
+  Network : disabled (--network=none)
+  Mounts  : none
+  PIDs    : capped at 64 (fork-bomb prevention)
+  Privesc : blocked (--security-opt no-new-privileges)
+  Timeout : 10 s wall-clock; container is docker-killed on expiry
 
 Large output protection
 -----------------------
@@ -26,10 +41,22 @@ Large output protection
   first 500 chars + [... N lines truncated ...] + last 500 chars
 """
 
+import difflib
+import json
 import subprocess
 import os
 import sys
 import tempfile
+import uuid
+
+from config import AUTO_RUN_DANGEROUS_TOOLS
+
+# ── Docker configuration ───────────────────────────────────────────────────────
+
+_DOCKER_IMAGE = "python:3.11-alpine"
+# Set to True at import time by _ensure_docker_ready() only when the daemon is
+# running and the image is available locally (pulling it if needed).
+_DOCKER_AVAILABLE = False
 
 # ── Large output protection ────────────────────────────────────────────────────
 
@@ -59,23 +86,35 @@ PROJECT_ROOT = os.path.realpath(
 
 # Source files that must never be silently overwritten.
 # write_file will always create a .bak backup before touching these.
+# os.path.normcase() is applied so membership checks are case-insensitive on
+# Windows (where C:\Foo and c:\foo refer to the same file).
 _PROTECTED_FILES: frozenset[str] = frozenset({
-    os.path.realpath(os.path.join(PROJECT_ROOT, "config.py")),
-    os.path.realpath(os.path.join(PROJECT_ROOT, "main.py")),
-    os.path.realpath(os.path.join(PROJECT_ROOT, "ingest.py")),
-    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "core.py")),
-    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "memory.py")),
-    os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "tools.py")),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "config.py"))),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "main.py"))),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "ingest.py"))),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "core.py"))),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "memory.py"))),
+    os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "agent", "tools.py"))),
 })
+
+
+# Crash-safe plan persistence: written atomically on every update_plan() call,
+# loaded back on startup via load_plan(), cleared by reset_plan() / finish_task().
+_PLAN_FILE: str = os.path.join(PROJECT_ROOT, "data", "active_plan.json")
 
 
 def _safe_path(raw_path: str) -> str | None:
     """
     Resolve the path (following symlinks and .. components) and confirm it sits
     inside PROJECT_ROOT.  Returns the resolved absolute path or None.
+    Case-insensitive on Windows: os.path.normcase() is applied to both paths
+    before comparison so C:\\Users and c:\\users are treated identically.
+    The returned path keeps its original case for display and file operations.
     """
     resolved = os.path.realpath(os.path.abspath(raw_path))
-    if resolved.startswith(PROJECT_ROOT + os.sep) or resolved == PROJECT_ROOT:
+    norm_resolved = os.path.normcase(resolved)
+    norm_root     = os.path.normcase(PROJECT_ROOT)
+    if norm_resolved.startswith(norm_root + os.sep) or norm_resolved == norm_root:
         return resolved
     return None
 
@@ -114,34 +153,167 @@ def _build_tree(path: str, prefix: str, lines: list):
             _build_tree(entry.path, prefix + extension, lines)
 
 
+# ── Docker readiness check ─────────────────────────────────────────────────────
+
+def _ensure_docker_ready() -> None:
+    """
+    Called once at module import time. Sets _DOCKER_AVAILABLE to True only if:
+      1. The Docker daemon is reachable  (docker info exits 0), AND
+      2. _DOCKER_IMAGE is present locally  (docker image inspect exits 0).
+
+    If the image is absent it is pulled automatically (step 3) before the flag
+    is set. Any failure prints a clear warning to stderr but never raises, so the
+    rest of the application continues to function without code-execution support.
+    """
+    global _DOCKER_AVAILABLE
+
+    # ── Step 1: is the daemon reachable? ──────────────────────────────────────
+    try:
+        result = subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            print(
+                "[tools] WARNING: Docker daemon is not running. "
+                "run_code() will be disabled until Docker is started.",
+                file=sys.stderr,
+            )
+            return
+    except FileNotFoundError:
+        print(
+            "[tools] WARNING: Docker is not installed (or not on PATH). "
+            "run_code() will be disabled.",
+            file=sys.stderr,
+        )
+        return
+    except subprocess.TimeoutExpired:
+        print(
+            "[tools] WARNING: 'docker info' timed out — daemon may be unresponsive. "
+            "run_code() will be disabled.",
+            file=sys.stderr,
+        )
+        return
+
+    # ── Step 2: is the image available locally? ────────────────────────────────
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", _DOCKER_IMAGE],
+        capture_output=True,
+        timeout=10,
+    )
+    if inspect.returncode != 0:
+        # ── Step 3: pull it ───────────────────────────────────────────────────
+        print(
+            f"[tools] Docker image '{_DOCKER_IMAGE}' not found locally. Pulling…",
+            file=sys.stderr,
+        )
+        try:
+            pull = subprocess.run(
+                ["docker", "pull", _DOCKER_IMAGE],
+                timeout=300,
+            )
+            if pull.returncode != 0:
+                print(
+                    f"[tools] WARNING: Failed to pull '{_DOCKER_IMAGE}'. "
+                    "run_code() will be disabled.",
+                    file=sys.stderr,
+                )
+                return
+            print(f"[tools] '{_DOCKER_IMAGE}' pulled successfully.", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print(
+                f"[tools] WARNING: 'docker pull {_DOCKER_IMAGE}' timed out. "
+                "run_code() will be disabled.",
+                file=sys.stderr,
+            )
+            return
+
+    _DOCKER_AVAILABLE = True
+
+
+_ensure_docker_ready()
+
+
 # ── Tool functions ─────────────────────────────────────────────────────────────
 # These functions contain their own _safe_path / error checks as defense-in-depth.
 # In production the autonomous loop must call them through SecurityManager.call().
 
 def run_code(code: str, language: str = "python") -> dict:
     """
-    Execute a Python snippet and return stdout/stderr.
+    Execute a Python snippet inside an ephemeral, isolated Docker container.
 
-    Security is enforced by SecurityManager (human approval + timeout).
-    Direct calls bypass the human-in-the-loop prompt — for testing only.
+    Isolation guarantees
+    --------------------
+    - Container is auto-removed after execution (--rm).
+    - Network is fully disabled (--network=none).
+    - No host filesystem is mounted — the container sees nothing.
+    - PID limit (--pids-limit 64) prevents fork-bomb attacks.
+    - No privilege escalation (--security-opt no-new-privileges).
+    - Hard 10-second wall-clock timeout; container is forcibly killed on expiry.
+
+    The code is passed as a direct CLI argument (python -c <code>) using
+    subprocess list form — no shell=True, so no shell injection is possible.
     """
     if language.lower() != "python":
         return {"success": False, "output": f"Language '{language}' not yet supported."}
 
+    if not _DOCKER_AVAILABLE:
+        return {
+            "success": False,
+            "output": (
+                "Docker is not available. run_code() is disabled. "
+                "Start Docker Desktop (or Docker Engine) and restart the application."
+            ),
+        }
+
+    # Unique name lets us docker-kill the container if the timeout fires.
+    # (subprocess timeout only kills the docker CLI process, not the container.)
+    container_name = f"agent-sandbox-{uuid.uuid4().hex[:12]}"
+
     try:
         result = subprocess.run(
-            ["python", "-c", code],
+            [
+                "docker", "run", "--rm",
+                "--name",         container_name,
+                "--network=none",
+                "--pids-limit",   "64",
+                "--security-opt", "no-new-privileges",
+                _DOCKER_IMAGE,
+                "python", "-c", code,
+            ],
             capture_output=True,
             text=True,
             timeout=10,
         )
-        raw_output = result.stdout or result.stderr
+
+        # Combine stdout + stderr; both matter for debugging.
+        parts = [s for s in (result.stdout, result.stderr) if s and s.strip()]
+        raw_output = "\n".join(parts).strip() or "(no output)"
+
         return {
             "success": result.returncode == 0,
-            "output": _truncate_output(raw_output),
+            "output":  _truncate_output(raw_output),
         }
+
     except subprocess.TimeoutExpired:
-        return {"success": False, "output": "Execution timed out (10s limit). The process was killed."}
+        # Kill the lingering container before returning — the CLI process death
+        # alone does not stop the container.
+        subprocess.run(["docker", "kill", container_name], capture_output=True)
+        return {
+            "success": False,
+            "output":  "Execution timed out (10s limit). Container was forcibly killed.",
+        }
+
+    except FileNotFoundError:
+        return {
+            "success": False,
+            "output":  (
+                "Docker executable not found. "
+                "Install Docker Desktop (or Docker Engine) and ensure the daemon is running."
+            ),
+        }
+
     except Exception as e:
         return {"success": False, "output": str(e)}
 
@@ -167,6 +339,41 @@ def read_file(path: str) -> dict:
         return {"success": False, "content": f"File not found: {safe}"}
     except Exception as e:
         return {"success": False, "content": str(e)}
+
+
+def _compute_diff(path: str, new_content: str, max_lines: int = 60) -> str:
+    """
+    Compute a unified diff between the current file on disk and new_content.
+
+    Returns
+    -------
+    str
+        - "(new file — no diff to show)"   if path does not exist yet
+        - "(no changes)"                    if content is identical
+        - unified diff text                 otherwise (capped at max_lines)
+    """
+    safe = _safe_path(path)
+    if safe is None or not os.path.isfile(safe):
+        return "(new file — no diff to show)"
+    try:
+        with open(safe, "r", encoding="utf-8") as f:
+            old_content = f.read()
+    except OSError as exc:
+        return f"(cannot read existing file for diff: {exc})"
+
+    old_lines = old_content.splitlines(keepends=True)
+    new_lines = new_content.splitlines(keepends=True)
+    diff_lines = list(difflib.unified_diff(
+        old_lines, new_lines,
+        fromfile=f"{os.path.basename(safe)} (current)",
+        tofile=f"{os.path.basename(safe)} (proposed)",
+        lineterm="",
+    ))
+    if not diff_lines:
+        return "(no changes)"
+    if len(diff_lines) > max_lines:
+        diff_lines = diff_lines[:max_lines] + [f"… ({len(diff_lines) - max_lines} more lines)"]
+    return "".join(diff_lines)
 
 
 def write_file(path: str, content: str) -> dict:
@@ -222,7 +429,7 @@ def write_file(path: str, content: str) -> dict:
         }
         if bak_path:
             result["backup"] = bak_path
-        if safe in _PROTECTED_FILES and bak_path is None:
+        if os.path.normcase(safe) in _PROTECTED_FILES and bak_path is None:
             # File was protected but did not exist yet — note it for the caller.
             result["note"] = "Protected source file created for the first time (no backup needed)."
         return result
@@ -270,6 +477,126 @@ def scan_project_structure() -> dict:
     _build_tree(PROJECT_ROOT, "", lines)
     tree = "\n".join(lines)
     return {"success": True, "tree": _truncate_output(tree)}
+
+
+def request_input(question: str = "") -> dict:
+    """
+    Pause the autonomous loop and ask the human a question.
+
+    The event loop in main.py will display 'question' to the user, collect
+    their reply, and resume the task via CodingAgent.continue_with(reply).
+
+    Parameters
+    ----------
+    question : str
+        The question or clarification request to show the user.
+
+    SAFE: pure control-flow signal — no filesystem access, no execution.
+    """
+    return {
+        "success":     True,
+        "needs_input": True,
+        "question":    question.strip() or "Please provide more information.",
+    }
+
+
+def finish_task(summary: str = "") -> dict:
+    """
+    Signal that the overarching user objective has been fully completed.
+
+    The autonomous loop in CodingAgent.run_task() detects the 'done' flag and
+    stops immediately, returning 'summary' as the final response shown to the user.
+
+    Parameters
+    ----------
+    summary : str
+        Concise description of what was accomplished.  Rendered as Markdown.
+
+    SAFE: pure control-flow signal — no filesystem access, no execution.
+    """
+    reset_plan()   # task is done — clear the crash-safe plan file
+    return {
+        "success": True,
+        "done":    True,
+        "summary": summary.strip() if summary else "Task completed.",
+    }
+
+
+# ── Task plan scratchpad ────────────────────────────────────────────────────────
+
+# Module-level singleton: persists the agent's active plan between tool calls.
+# get_current_plan() is imported by core.py to inject the plan into the system
+# prompt on every autonomous-loop iteration.
+# The plan is also written to _PLAN_FILE so it survives process crashes.
+_plan_state: dict = {"content": ""}
+
+
+def load_plan() -> None:
+    """
+    Load the active plan from disk into _plan_state.
+
+    Called once at startup (from CodingAgent.__init__) so a plan written during
+    a previous run that ended in a crash is automatically restored.
+    Silently no-ops if the file is absent, empty, or corrupt.
+    """
+    try:
+        with open(_PLAN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        _plan_state["content"] = data.get("content", "")
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        _plan_state["content"] = ""
+
+
+def _save_plan_to_disk() -> None:
+    """Atomic write of _plan_state to _PLAN_FILE (.tmp → replace)."""
+    os.makedirs(os.path.dirname(_PLAN_FILE), exist_ok=True)
+    tmp = _PLAN_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"content": _plan_state["content"]}, f, ensure_ascii=False)
+    os.replace(tmp, _PLAN_FILE)
+
+
+def _clear_plan_file() -> None:
+    """Remove _PLAN_FILE from disk; silent if already absent."""
+    try:
+        os.remove(_PLAN_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def update_plan(content: str = "") -> dict:
+    """
+    Write or overwrite the agent's active task plan.
+
+    The plan is stored in memory and persisted to data/active_plan.json
+    atomically (write to .tmp then os.replace()) so it survives process crashes.
+    It is automatically re-injected into the system prompt at the start of every
+    loop iteration so the agent never loses track of its current progress.
+
+    Parameters
+    ----------
+    content : str
+        Full text of the current plan (the raw text inside the <plan> block).
+
+    SAFE: writes only to the designated plan file inside the data/ directory.
+    """
+    _plan_state["content"] = content.strip()
+    _save_plan_to_disk()
+    return {
+        "success": True,
+        "stored":  len(_plan_state["content"]),
+    }
+
+
+def get_current_plan() -> str:
+    """Return the agent's current persisted plan, or '' if none has been set."""
+    return _plan_state["content"]
+
+
+def reset_plan() -> None:
+    """Clear the persisted plan in memory and remove the on-disk file."""
+    _plan_state["content"] = ""
+    _clear_plan_file()
 
 
 # ── Lint constants ──────────────────────────────────────────────────────────────
@@ -401,17 +728,21 @@ class SecurityManager:
     ────────────────────────────────
     1. Unknown tool name    → reject, return error dict
     2. Path argument found  → _safe_path() pre-flight; reject if outside PROJECT_ROOT
-    3. DANGEROUS tool       → print args, ask user y/n; abort if denied
+    3. DANGEROUS tool       → if AUTO_RUN_DANGEROUS_TOOLS: log & proceed autonomously
+                              else: ask user y/n; abort if denied
     4. Execute tool fn      → return its result dict
 
     Classification
     ──────────────
-    SAFE      — auto-run, no prompt
-    DANGEROUS — human approval required every time, no exceptions
+    SAFE      — auto-run, no prompt (unchanged)
+    DANGEROUS — autonomous when AUTO_RUN_DANGEROUS_TOOLS=True; y/n prompt otherwise
     """
 
     # Auto-run without asking the user.
-    SAFE: frozenset[str] = frozenset({"scan_project_structure", "lint_code", "list_files", "read_file"})
+    SAFE: frozenset[str] = frozenset({
+        "scan_project_structure", "lint_code", "list_files", "read_file",
+        "finish_task", "request_input", "update_plan",
+    })
 
     # Must receive explicit y/yes before executing.
     DANGEROUS: frozenset[str] = frozenset({"run_code", "write_file"})
@@ -431,6 +762,9 @@ class SecurityManager:
             "read_file":              read_file,
             "list_files":             list_files,
             "write_file":             write_file,
+            "finish_task":            finish_task,
+            "request_input":          request_input,
+            "update_plan":            update_plan,
         }
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -452,9 +786,11 @@ class SecurityManager:
         if path_error:
             return {"success": False, "error": path_error}
 
-        # Gate 3 — human-in-the-loop for dangerous tools
+        # Gate 3 — dangerous-tool policy
         if tool_name in self.DANGEROUS:
-            if not self._confirm(tool_name, kwargs):
+            if AUTO_RUN_DANGEROUS_TOOLS:
+                self._log_autonomous(tool_name, kwargs)
+            elif not self._confirm(tool_name, kwargs):
                 return {"success": False, "error": "Execution denied by user."}
 
         # Gate 4 — execute
@@ -480,6 +816,35 @@ class SecurityManager:
                 )
         return None
 
+    def _log_autonomous(self, tool_name: str, kwargs: dict) -> None:
+        """
+        Print an audit line when a DANGEROUS tool runs autonomously
+        (AUTO_RUN_DANGEROUS_TOOLS=True).  No user input is requested.
+        """
+        separator = "─" * 60
+        print(f"\n[SecurityManager] AUTO executing DANGEROUS tool: '{tool_name}'")
+        print(separator)
+        if tool_name == "run_code":
+            lang = kwargs.get("language", "python")
+            code = kwargs.get("code", "")
+            print(f"Language : {lang}")
+            print(code)
+        elif tool_name == "write_file":
+            path    = kwargs.get("path", "")
+            content = kwargs.get("content", "")
+            print(f"  path  = {path}")
+            print(f"  bytes = {len(content.encode('utf-8'))}")
+            diff = _compute_diff(path, content)
+            print("Diff (unified):")
+            print(diff)
+        else:
+            for key, val in kwargs.items():
+                preview = str(val)
+                if len(preview) > 300:
+                    preview = preview[:300] + "…"
+                print(f"  {key} = {preview}")
+        print(separator)
+
     def _confirm(self, tool_name: str, kwargs: dict) -> bool:
         """
         Print the tool name and its arguments, then ask for y/n approval.
@@ -494,6 +859,15 @@ class SecurityManager:
             code = kwargs.get("code", "")
             print(f"Language : {lang}")
             print(code)
+        elif tool_name == "write_file":
+            path     = kwargs.get("path", "")
+            content  = kwargs.get("content", "")
+            print(f"  path  = {path}")
+            print(f"  bytes = {len(content.encode('utf-8'))}")
+            print()
+            diff = _compute_diff(path, content)
+            print("Diff (unified):")
+            print(diff)
         else:
             for key, val in kwargs.items():
                 preview = str(val)
@@ -534,4 +908,173 @@ TOOLS = {
     "read_file":              read_file,
     "list_files":             list_files,
     "write_file":             write_file,
+    "finish_task":            finish_task,
+    "request_input":          request_input,
+    "update_plan":            update_plan,
 }
+
+# ── Native API tool schemas ─────────────────────────────────────────────────────
+# Passed as tools=TOOL_SCHEMAS to client.messages.create() so the Anthropic API
+# handles all tool-call serialisation/parsing instead of text regex.
+
+TOOL_SCHEMAS: list[dict] = [
+    {
+        "name": "scan_project_structure",
+        "description": (
+            "Return a recursive directory tree of the project root. "
+            "Always call this first before guessing any file path."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_files",
+        "description": (
+            "List files and subdirectories inside one directory, "
+            "sandboxed to the project root."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "directory": {
+                    "type": "string",
+                    "description": "Directory path relative to or inside the project root.",
+                },
+            },
+            "required": ["directory"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read the full text of a file, sandboxed to the project root.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path relative to or inside the project root.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "lint_code",
+        "description": (
+            "Run static analysis (flake8 / pylint) on a Python code snippet. "
+            "The code is never executed — safe for validation before write_file or run_code."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Python source code to analyse.",
+                },
+            },
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "run_code",
+        "description": (
+            "Execute a Python snippet and return stdout/stderr. "
+            "Hard timeout: 10 s. If it fails, read the error and retry with a fix."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Python source code to execute.",
+                },
+                "language": {
+                    "type": "string",
+                    "description": "Programming language. Only 'python' is supported.",
+                    "enum": ["python"],
+                },
+            },
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": (
+            "Write or overwrite a file inside the project root. "
+            "A .bak backup is always created before overwriting an existing file."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Destination file path inside the project root.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full text content to write to the file.",
+                },
+            },
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "request_input",
+        "description": (
+            "Pause the autonomous loop and ask the human a question. "
+            "Use only when you genuinely cannot proceed without clarification — "
+            "e.g., ambiguous requirements or a choice between irreversible options. "
+            "Do NOT use to confirm routine steps; proceed autonomously when possible."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "The question or clarification request to show the user.",
+                },
+            },
+            "required": ["question"],
+        },
+    },
+    {
+        "name": "finish_task",
+        "description": (
+            "Signal that the overarching user objective is fully complete. "
+            "The autonomous loop stops immediately and the summary is shown to the user. "
+            "Call this when all <plan> sub-tasks are marked [x]."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Concise Markdown summary of everything that was accomplished.",
+                },
+            },
+            "required": ["summary"],
+        },
+    },
+    {
+        "name": "update_plan",
+        "description": (
+            "Persist the agent's current task plan so it is re-injected into the "
+            "system prompt on every loop iteration. "
+            "Call this immediately after outputting a <plan> block in your response. "
+            "Pass the raw text content of the plan (numbered steps with [ ] / [x] markers)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": (
+                        "Full plan text to persist — typically the text inside "
+                        "your <plan>...</plan> block, including the Task line and "
+                        "all numbered steps."
+                    ),
+                },
+            },
+            "required": ["content"],
+        },
+    },
+]

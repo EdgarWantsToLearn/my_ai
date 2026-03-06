@@ -1,11 +1,14 @@
-import re
+import json
 import time
 import anthropic
+from dataclasses import dataclass, field
 from config import (
     ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME,
     RAG_TOTAL_BUDGET, RAG_SYSTEM_RESERVE, RAG_MAX_PAST, RAG_FETCH_PAST,
+    MAX_TOOL_CALLS, MAX_AUTONOMOUS_STEPS,
 )
 from agent.memory import Memory
+from agent.tools import security, TOOL_SCHEMAS, get_current_plan, reset_plan, load_plan
 
 # Exponential backoff delays in seconds (3 retries → 4 total attempts max).
 _RETRY_DELAYS = (1, 2, 4)
@@ -16,6 +19,26 @@ _SYSTEM_RESERVE = RAG_SYSTEM_RESERVE  # Priority 1 — always held back for SYST
 _MAX_PAST       = RAG_MAX_PAST        # Priority 3 — max exchanges in active window
 _FETCH_PAST     = RAG_FETCH_PAST      # fetched from ChromaDB before reranking
                                       # (_FETCH_PAST > _MAX_PAST so summarisation triggers)
+
+
+@dataclass
+class TaskOutcome:
+    """
+    Return value of run_task() and continue_with().
+
+    reason values
+    ─────────────
+    "done"            finish_task was called, or the final response had no tool calls.
+                      'response' is the text to display to the user.
+    "needs_input"     request_input was called mid-task.
+                      'question' holds the AI's question; call agent.continue_with(reply).
+    "limit_reached"   MAX_TOOL_CALLS iterations exhausted; 'response' is the last AI text.
+    "circuit_breaker" MAX_AUTONOMOUS_STEPS individual tool calls fired consecutively without
+                      finish_task or request_input; the agent's history is cleared by main.py.
+    """
+    response: str
+    reason:   str         # "done" | "needs_input" | "limit_reached" | "circuit_breaker"
+    question: str = field(default="")   # populated when reason == "needs_input"
 
 
 class CodingAgent:
@@ -45,10 +68,17 @@ class CodingAgent:
         self.history = []
         self.name = AI_NAME
         self.memory = Memory()
+        load_plan()   # restore any plan that survived a crash
         self._last_user_message = ""
         self._last_ai_response = ""
+        # Tool outputs buffered when request_input pauses the loop.
+        # continue_with() drains this buffer before injecting the human reply.
+        self._pending_tool_outputs: list[dict] = []
+        # Circuit-breaker counter: total individual tool_use blocks executed since
+        # the last time a human gained control.  Reset in run_task / continue_with.
+        self._autonomous_steps: int = 0
 
-    def chat(self, user_message: str) -> str:
+    def chat(self, user_message: str) -> anthropic.types.Message:
         """Send a message and get a response, enriched with long-term memory."""
 
         # 1. Corrections first (highest priority — learned from past mistakes)
@@ -76,20 +106,35 @@ class CodingAgent:
             self.client,
             model=MODEL,
             max_tokens=8096,
-            system=SYSTEM_PROMPT,
+            system=self._build_system_prompt(),
             messages=self.history,
+            tools=TOOL_SCHEMAS,
         )
-        assistant_message = response.content[0].text
 
-        # 6. Store last exchange (for feedback loop)
+        # 6. Extract text content for memory and feedback
+        text_content = _extract_text(response)
         self._last_user_message = user_message
-        self._last_ai_response = assistant_message
+        self._last_ai_response = text_content
 
-        # 7. Save to memory
-        self.memory.save_exchange(user_message, assistant_message)
-        self.history.append({"role": "assistant", "content": assistant_message})
+        # 7. Save to memory.
+        # If the model responded with text, save that directly.
+        # If it responded with only tool_use blocks (no text), save a lightweight
+        # stub listing the tools called — ensures the task is always captured in
+        # the conversation collection for future RAG retrieval.
+        if text_content:
+            self.memory.save_exchange(user_message, text_content)
+        else:
+            tools_called = [b.name for b in response.content if b.type == "tool_use"]
+            if tools_called:
+                self.memory.save_exchange(
+                    user_message,
+                    f"[Agent responded with tool calls: {', '.join(tools_called)}]",
+                )
 
-        return assistant_message
+        # 8. Store native content blocks (may include tool_use blocks)
+        self.history.append({"role": "assistant", "content": response.content})
+
+        return response
 
     def learn_correction(self, correct_answer: str):
         """Called when user corrects a wrong answer. Core of auto-learning."""
@@ -110,8 +155,166 @@ class CodingAgent:
         self.memory.boost_last_exchange()
 
     def reset(self):
-        """Clear short-term history (long-term memory kept on disk)."""
+        """Clear short-term history and active plan (long-term memory kept on disk)."""
         self.history = []
+        reset_plan()
+
+    def _build_system_prompt(self) -> str:
+        """
+        Return the effective system prompt for this iteration.
+
+        If the agent has called update_plan() at least once, the persisted plan
+        is appended under '## Active task plan' so the model always has its
+        current progress in view — even after many tool-call iterations.
+        """
+        plan = get_current_plan()
+        if not plan:
+            return SYSTEM_PROMPT
+        return SYSTEM_PROMPT + f"\n\n## Active task plan\n{plan}"
+
+    # ── Autonomous execution loop ───────────────────────────────────────────────
+
+    def _continue(self) -> anthropic.types.Message:
+        """
+        One more API call using the current history — no RAG, no memory save.
+        Used by _agentic_loop() between tool-call iterations.
+        """
+        response = _call_with_retry(
+            self.client,
+            model=MODEL,
+            max_tokens=8096,
+            system=self._build_system_prompt(),
+            messages=self.history,
+            tools=TOOL_SCHEMAS,
+        )
+        self._last_ai_response = _extract_text(response)
+        self.history.append({"role": "assistant", "content": response.content})
+        return response
+
+    def _agentic_loop(
+        self, first_response: anthropic.types.Message, on_tool_result
+    ) -> TaskOutcome:
+        """
+        Core event loop shared by run_task() and continue_with().
+
+        Iterates: detect tool_use → execute → inject tool_result blocks → _continue().
+        Stops at one of four conditions:
+
+          "done"            stop_reason != "tool_use", or finish_task was called.
+          "needs_input"     request_input was called.  tool_result dicts are stored in
+                            self._pending_tool_outputs; call continue_with() to resume.
+          "limit_reached"   MAX_TOOL_CALLS iterations exhausted.
+          "circuit_breaker" MAX_AUTONOMOUS_STEPS individual tool calls fired without
+                            finish_task or request_input returning control to the user.
+        """
+        response = first_response
+
+        for iteration in range(1, MAX_TOOL_CALLS + 1):
+            if response.stop_reason != "tool_use":
+                return TaskOutcome(response=_extract_text(response), reason="done")
+
+            tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
+
+            # ── Circuit breaker ────────────────────────────────────────────────
+            # Count individual tool calls (not iterations) so parallel tool-use
+            # blocks each consume budget.  Check BEFORE executing so we never
+            # run tools we weren't budgeted for.
+            self._autonomous_steps += len(tool_use_blocks)
+            if self._autonomous_steps > MAX_AUTONOMOUS_STEPS:
+                return TaskOutcome(
+                    response=_extract_text(response),
+                    reason="circuit_breaker",
+                )
+
+            tool_results:   list[dict] = []
+            finish_summary: str | None = None
+            input_question: str | None = None
+
+            for block in tool_use_blocks:
+                result = security.call(block.name, **dict(block.input))
+
+                if on_tool_result is not None:
+                    on_tool_result(block.name, result)
+
+                tool_results.append({
+                    "type":        "tool_result",
+                    "tool_use_id": block.id,
+                    "content":     json.dumps(result, ensure_ascii=False),
+                    "is_error":    not result.get("success", True),
+                })
+
+                # finish_task wins over request_input when both appear in one batch.
+                if result.get("done"):
+                    finish_summary = result.get("summary", "Task completed.")
+                elif result.get("needs_input") and finish_summary is None:
+                    input_question = result.get("question", "Please provide more information.")
+
+            # request_input: buffer tool_results so continue_with() can combine them
+            # with the human reply in one user turn (preserves user/assistant alternation).
+            if input_question is not None:
+                self._pending_tool_outputs = tool_results
+                return TaskOutcome(
+                    response=_extract_text(response),
+                    reason="needs_input",
+                    question=input_question,
+                )
+
+            # Inject all tool_result blocks as one user turn.
+            self.history.append({"role": "user", "content": tool_results})
+
+            if finish_summary is not None:
+                return TaskOutcome(response=finish_summary, reason="done")
+
+            if iteration == MAX_TOOL_CALLS:
+                print(
+                    f"\n[agentic loop] Reached max tool calls ({MAX_TOOL_CALLS}). "
+                    "Stopping and returning current response.",
+                    flush=True,
+                )
+                return TaskOutcome(response=_extract_text(response), reason="limit_reached")
+
+            response = self._continue()
+
+        # Unreachable — every loop iteration returns explicitly.
+        return TaskOutcome(response=_extract_text(response), reason="limit_reached")
+
+    def run_task(self, user_message: str, on_tool_result=None) -> TaskOutcome:
+        """
+        Start a new task.
+
+        Makes one RAG-enriched API call via chat(), then hands control to
+        _agentic_loop() which runs autonomously until a stop condition fires.
+
+        Returns a TaskOutcome describing why execution paused:
+          "done"            → show response, ask feedback, wait for next task
+          "needs_input"     → show question, collect reply, call continue_with()
+          "limit_reached"   → show response, ask feedback, wait for next task
+          "circuit_breaker" → print error, reset agent, wait for next task
+        """
+        self._pending_tool_outputs = []   # clear any stale state from a previous task
+        self._autonomous_steps     = 0    # new task → fresh circuit-breaker budget
+        response = self.chat(user_message)
+        return self._agentic_loop(response, on_tool_result)
+
+    def continue_with(self, user_reply: str, on_tool_result=None) -> TaskOutcome:
+        """
+        Resume a task that paused via request_input.
+
+        Combines the buffered tool_result dicts (from the request_input call) with
+        the human's reply text block in a single user turn — keeping history
+        alternation valid — then re-enters _agentic_loop().
+
+        The circuit-breaker counter is reset here because the human has just
+        intervened, so "consecutive autonomous tool calls" starts fresh.
+        """
+        combined: list[dict] = self._pending_tool_outputs + [
+            {"type": "text", "text": f"Human reply: {user_reply}"}
+        ]
+        self._pending_tool_outputs = []
+        self._autonomous_steps     = 0   # human intervened → reset consecutive count
+        self.history.append({"role": "user", "content": combined})
+        response = self._continue()
+        return self._agentic_loop(response, on_tool_result)
 
     def get_history_length(self) -> int:
         return len(self.history) // 2
@@ -274,12 +477,8 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
     return "\n\n".join(parts)
 
 
-def extract_python_code(text: str) -> str | None:
-    """
-    Extract the first ```python ... ``` block from a markdown response.
-    Returns the code as a string, or None if no block is found.
-    """
-    match = re.search(r"```python\s*\n(.*?)```", text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return None
+def _extract_text(response: anthropic.types.Message) -> str:
+    """Join all text blocks from a native API response into a single string."""
+    return "\n".join(
+        block.text for block in response.content if block.type == "text"
+    ).strip()

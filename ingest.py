@@ -4,18 +4,26 @@ Feed documents into your AI's long-term knowledge base.
 Usage:
   python ingest.py data/knowledge/file.txt       <- single text file
   python ingest.py data/knowledge/file.pdf       <- single PDF
+  python ingest.py data/knowledge/file.py        <- Python source file
+  python ingest.py data/knowledge/file.md        <- Markdown file
+  python ingest.py data/knowledge/file.json      <- JSON file
+  python ingest.py data/knowledge/file.csv       <- CSV file
+  python ingest.py data/knowledge/file.html      <- HTML file
   python ingest.py https://example.com/page      <- web page URL
-  python ingest.py data/knowledge/               <- entire folder (.txt + .pdf)
+  python ingest.py data/knowledge/               <- entire folder (all supported formats)
 """
 
 import sys
 import os
 import re
+import csv
 import requests
 from pypdf import PdfReader
 from bs4 import BeautifulSoup
 from agent.memory import Memory
 from rich.console import Console
+
+_SUPPORTED_EXTS = (".txt", ".pdf", ".py", ".md", ".json", ".csv", ".html")
 
 console = Console(highlight=False)
 
@@ -35,6 +43,37 @@ def read_pdf(path: str) -> str:
         if text:
             pages.append(text.strip())
     return "\n\n".join(pages)
+
+
+def read_py(path: str) -> str:
+    return read_txt(path)
+
+
+def read_md(path: str) -> str:
+    return read_txt(path)
+
+
+def read_json(path: str) -> str:
+    return read_txt(path)
+
+
+def read_csv(path: str) -> str:
+    rows = []
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            rows.append(" | ".join(f"{k}: {v}" for k, v in row.items()))
+    return "\n".join(rows)
+
+
+def read_html(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    soup = BeautifulSoup(raw, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+        tag.decompose()
+    text = soup.get_text(separator="\n")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def read_url(url: str) -> tuple[str, str]:
@@ -107,10 +146,14 @@ def ingest_file(path: str, memory: Memory):
     try:
         if ext == ".pdf":
             text = read_pdf(path)
-        elif ext == ".txt":
+        elif ext in (".txt", ".py", ".md", ".json"):
             text = read_txt(path)
+        elif ext == ".csv":
+            text = read_csv(path)
+        elif ext == ".html":
+            text = read_html(path)
         else:
-            console.print(f"[yellow]SKIP[/yellow] {name} (unsupported format, use .txt or .pdf)")
+            console.print(f"[yellow]SKIP[/yellow] {name} (unsupported format)")
             return
 
         if not text.strip():
@@ -151,8 +194,7 @@ def main():
     if len(sys.argv) < 2:
         console.print(
             "[yellow]Usage:[/yellow]\n"
-            "  python ingest.py file.txt\n"
-            "  python ingest.py file.pdf\n"
+            "  python ingest.py file.txt / .pdf / .py / .md / .json / .csv / .html\n"
             "  python ingest.py https://example.com\n"
             "  python ingest.py data/knowledge/"
         )
@@ -170,10 +212,10 @@ def main():
         files = [
             os.path.join(target, f)
             for f in os.listdir(target)
-            if f.endswith(".txt") or f.endswith(".pdf")
+            if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
         ]
         if not files:
-            console.print(f"[yellow]No .txt or .pdf files found in {target}[/yellow]")
+            console.print(f"[yellow]No supported files found in {target}[/yellow]")
             return
         for path in sorted(files):
             ingest_file(path, memory)
