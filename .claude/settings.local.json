@@ -29,7 +29,10 @@
       "Bash(python -:*)",
       "Bash(python -c \"from agent.memory import Memory; print\\(''Import OK''\\)\")",
       "Bash(python:*)",
-      "Bash(pip install:*)"
+      "Bash(pip install:*)",
+      "Bash(tail:*)",
+      "Bash(cd \"C:/Users/Edgar Rajau/OneDrive/Bureau/Bureau/claude/code/my_ai/web-ui\" && npx tsc --noEmit 2>&1)",
+      "Bash(echo EXIT:$?:*)"
     ]
   }
 }
