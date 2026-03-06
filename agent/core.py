@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import anthropic
@@ -35,10 +36,18 @@ class TaskOutcome:
     "limit_reached"   MAX_TOOL_CALLS iterations exhausted; 'response' is the last AI text.
     "circuit_breaker" MAX_AUTONOMOUS_STEPS individual tool calls fired consecutively without
                       finish_task or request_input; the agent's history is cleared by main.py.
+
+    was_streamed
+    ────────────
+    True  when 'response' was already printed to the terminal token-by-token via the
+          on_text_chunk callback.  main.py must NOT re-print it in this case.
+    False when 'response' was NOT streamed (e.g. finish_task summary, which comes from a
+          tool argument rather than a text block).  main.py should Markdown-render it.
     """
-    response: str
-    reason:   str         # "done" | "needs_input" | "limit_reached" | "circuit_breaker"
-    question: str = field(default="")   # populated when reason == "needs_input"
+    response:     str
+    reason:       str          # "done" | "needs_input" | "limit_reached" | "circuit_breaker"
+    question:     str  = field(default="")     # populated when reason == "needs_input"
+    was_streamed: bool = field(default=False)  # True → text already printed, skip re-render
 
 
 class CodingAgent:
@@ -64,7 +73,7 @@ class CodingAgent:
                 f"Fix: set RAG_FETCH_PAST > {_MAX_PAST}."
             )
 
-        self.client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        self.client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
         self.history = []
         self.name = AI_NAME
         self.memory = Memory()
@@ -77,20 +86,26 @@ class CodingAgent:
         # Circuit-breaker counter: total individual tool_use blocks executed since
         # the last time a human gained control.  Reset in run_task / continue_with.
         self._autonomous_steps: int = 0
+        # Streaming callback: called with each text delta as it arrives from the API.
+        # Set by run_task() / continue_with(); read by chat() and _continue().
+        self._on_text_chunk = None
 
-    def chat(self, user_message: str) -> anthropic.types.Message:
+    async def chat(self, user_message: str) -> anthropic.types.Message:
         """Send a message and get a response, enriched with long-term memory."""
 
-        # 1. Corrections first (highest priority — learned from past mistakes)
-        corrections = self.memory.search_corrections(user_message, n=2)
+        # 1-2. All three ChromaDB searches are independent — run concurrently.
+        corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
+            asyncio.to_thread(self.memory.search_corrections, user_message, n=2),
+            asyncio.to_thread(self.memory.search_knowledge, user_message, n=3),
+            asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST),
+        )
 
-        # 2. Then knowledge base and past conversations (fetch up to _MAX_PAST)
-        knowledge_chunks = self.memory.search_knowledge(user_message, n=3)
-        past_exchanges = self.memory.search_conversations(user_message, n=_FETCH_PAST)
-
-        # 3. Prune context to stay under token budget
-        corrections, knowledge_chunks, past_exchanges = _prune_context(
-            corrections, knowledge_chunks, past_exchanges, memory=self.memory
+        # 3. Prune context to stay under token budget.
+        # Run in a thread: _count_tokens (tiktoken) and summarize_old_exchange
+        # (ChromaDB write) inside _prune_context are both blocking.
+        corrections, knowledge_chunks, past_exchanges = await asyncio.to_thread(
+            _prune_context, corrections, knowledge_chunks, past_exchanges,
+            memory=self.memory,
         )
 
         # 4. Build context block (corrections injected at top)
@@ -102,8 +117,9 @@ class CodingAgent:
 
         # 5. Call the API (with automatic retry on transient errors)
         self.history.append({"role": "user", "content": enriched_message})
-        response = _call_with_retry(
+        response = await _call_with_retry(
             self.client,
+            on_text_chunk=self._on_text_chunk,
             model=MODEL,
             max_tokens=8096,
             system=self._build_system_prompt(),
@@ -122,11 +138,12 @@ class CodingAgent:
         # stub listing the tools called — ensures the task is always captured in
         # the conversation collection for future RAG retrieval.
         if text_content:
-            self.memory.save_exchange(user_message, text_content)
+            await asyncio.to_thread(self.memory.save_exchange, user_message, text_content)
         else:
             tools_called = [b.name for b in response.content if b.type == "tool_use"]
             if tools_called:
-                self.memory.save_exchange(
+                await asyncio.to_thread(
+                    self.memory.save_exchange,
                     user_message,
                     f"[Agent responded with tool calls: {', '.join(tools_called)}]",
                 )
@@ -136,23 +153,25 @@ class CodingAgent:
 
         return response
 
-    def learn_correction(self, correct_answer: str):
+    async def learn_correction(self, correct_answer: str):
         """Called when user corrects a wrong answer. Core of auto-learning."""
-        self.memory.save_correction(
+        await asyncio.to_thread(
+            self.memory.save_correction,
             question=self._last_user_message,
             wrong_answer=self._last_ai_response,
             correct_answer=correct_answer,
         )
 
-    def learn_positive(self):
+    async def learn_positive(self):
         """Called when user confirms an answer was correct. Reinforces good answers."""
-        self.memory.save_positive_feedback(
+        await asyncio.to_thread(
+            self.memory.save_positive_feedback,
             question=self._last_user_message,
             good_answer=self._last_ai_response,
         )
         # Elevate the conversation entry's utility_score to 5 so it outranks
         # casual chatter during future retrievals.
-        self.memory.boost_last_exchange()
+        await asyncio.to_thread(self.memory.boost_last_exchange)
 
     def reset(self):
         """Clear short-term history and active plan (long-term memory kept on disk)."""
@@ -174,13 +193,14 @@ class CodingAgent:
 
     # ── Autonomous execution loop ───────────────────────────────────────────────
 
-    def _continue(self) -> anthropic.types.Message:
+    async def _continue(self) -> anthropic.types.Message:
         """
         One more API call using the current history — no RAG, no memory save.
         Used by _agentic_loop() between tool-call iterations.
         """
-        response = _call_with_retry(
+        response = await _call_with_retry(
             self.client,
+            on_text_chunk=self._on_text_chunk,
             model=MODEL,
             max_tokens=8096,
             system=self._build_system_prompt(),
@@ -191,7 +211,7 @@ class CodingAgent:
         self.history.append({"role": "assistant", "content": response.content})
         return response
 
-    def _agentic_loop(
+    async def _agentic_loop(
         self, first_response: anthropic.types.Message, on_tool_result
     ) -> TaskOutcome:
         """
@@ -211,7 +231,11 @@ class CodingAgent:
 
         for iteration in range(1, MAX_TOOL_CALLS + 1):
             if response.stop_reason != "tool_use":
-                return TaskOutcome(response=_extract_text(response), reason="done")
+                return TaskOutcome(
+                    response=_extract_text(response),
+                    reason="done",
+                    was_streamed=True,
+                )
 
             tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
 
@@ -224,25 +248,47 @@ class CodingAgent:
                 return TaskOutcome(
                     response=_extract_text(response),
                     reason="circuit_breaker",
+                    was_streamed=True,
                 )
 
+            # ── Execute all tool calls concurrently ────────────────────────────
+            # Blocks from a single response are independent by construction —
+            # the model cannot chain tool calls within one turn — so they run
+            # in parallel.  security.call() is the sole entry point for every
+            # invocation; its 4-gate pipeline (unknown-tool, path-sandbox,
+            # dangerous-policy, execute) is preserved per call.
+            #
+            # Each _run_tool coroutine offloads the blocking security.call() to
+            # a thread pool via asyncio.to_thread(), then fires on_tool_result
+            # back in the event-loop thread (no cross-thread UI calls).
+            # asyncio.gather() runs all coroutines concurrently and returns
+            # (tool_use_id, result) pairs; results are then re-assembled in the
+            # original block order because the Anthropic API requires tool_result
+            # ids to match their tool_use counterparts positionally.
+            async def _run_tool(block) -> tuple[str, dict]:
+                result = await asyncio.to_thread(
+                    security.call, block.name, **dict(block.input)
+                )
+                if on_tool_result is not None:
+                    on_tool_result(block.name, result)
+                return block.id, result
+
+            pairs = await asyncio.gather(*(_run_tool(b) for b in tool_use_blocks))
+            results_by_id: dict[str, dict] = dict(pairs)
+
+            # Re-assemble in original block order; detect control-flow signals.
             tool_results:   list[dict] = []
             finish_summary: str | None = None
             input_question: str | None = None
 
             for block in tool_use_blocks:
-                result = security.call(block.name, **dict(block.input))
-
-                if on_tool_result is not None:
-                    on_tool_result(block.name, result)
-
+                result = results_by_id[block.id]
                 tool_results.append({
                     "type":        "tool_result",
                     "tool_use_id": block.id,
                     "content":     json.dumps(result, ensure_ascii=False),
                     "is_error":    not result.get("success", True),
                 })
-
                 # finish_task wins over request_input when both appear in one batch.
                 if result.get("done"):
                     finish_summary = result.get("summary", "Task completed.")
@@ -257,6 +303,7 @@ class CodingAgent:
                     response=_extract_text(response),
                     reason="needs_input",
                     question=input_question,
+                    was_streamed=True,
                 )
 
             # Inject all tool_result blocks as one user turn.
@@ -271,19 +318,32 @@ class CodingAgent:
                     "Stopping and returning current response.",
                     flush=True,
                 )
-                return TaskOutcome(response=_extract_text(response), reason="limit_reached")
+                return TaskOutcome(
+                    response=_extract_text(response),
+                    reason="limit_reached",
+                    was_streamed=True,
+                )
 
-            response = self._continue()
+            response = await self._continue()
 
         # Unreachable — every loop iteration returns explicitly.
-        return TaskOutcome(response=_extract_text(response), reason="limit_reached")
+        return TaskOutcome(
+            response=_extract_text(response),
+            reason="limit_reached",
+            was_streamed=True,
+        )
 
-    def run_task(self, user_message: str, on_tool_result=None) -> TaskOutcome:
+    async def run_task(self, user_message: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
         """
         Start a new task.
 
         Makes one RAG-enriched API call via chat(), then hands control to
         _agentic_loop() which runs autonomously until a stop condition fires.
+
+        on_text_chunk(delta: str) — called with each streamed text delta as it
+        arrives from the API.  When provided, every API call (chat + _continue)
+        streams text live; the final Message is still returned as normal so all
+        history/memory handling is unchanged.
 
         Returns a TaskOutcome describing why execution paused:
           "done"            → show response, ask feedback, wait for next task
@@ -293,10 +353,11 @@ class CodingAgent:
         """
         self._pending_tool_outputs = []   # clear any stale state from a previous task
         self._autonomous_steps     = 0    # new task → fresh circuit-breaker budget
-        response = self.chat(user_message)
-        return self._agentic_loop(response, on_tool_result)
+        self._on_text_chunk        = on_text_chunk
+        response = await self.chat(user_message)
+        return await self._agentic_loop(response, on_tool_result)
 
-    def continue_with(self, user_reply: str, on_tool_result=None) -> TaskOutcome:
+    async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
         """
         Resume a task that paused via request_input.
 
@@ -312,22 +373,34 @@ class CodingAgent:
         ]
         self._pending_tool_outputs = []
         self._autonomous_steps     = 0   # human intervened → reset consecutive count
+        self._on_text_chunk        = on_text_chunk
         self.history.append({"role": "user", "content": combined})
-        response = self._continue()
-        return self._agentic_loop(response, on_tool_result)
+        response = await self._continue()
+        return await self._agentic_loop(response, on_tool_result)
 
     def get_history_length(self) -> int:
         return len(self.history) // 2
 
-    def memory_stats(self) -> dict:
-        return self.memory.stats()
+    async def memory_stats(self) -> dict:
+        return await asyncio.to_thread(self.memory.stats)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _call_with_retry(client: anthropic.Anthropic, **kwargs):
+def _call_with_retry(client: anthropic.Anthropic, on_text_chunk=None, **kwargs):
     """
-    Call client.messages.create(**kwargs) with exponential backoff.
+    Call the Anthropic API with exponential backoff retry.
+
+    When on_text_chunk is provided, uses client.messages.stream() so each text
+    delta is forwarded to on_text_chunk(delta) as it arrives.  The final
+    anthropic.types.Message (identical in shape to messages.create()) is returned
+    once the stream finishes — all callers work unchanged.
+
+    When on_text_chunk is None, falls back to client.messages.create().
+
+    Tool-use blocks are handled transparently by the SDK: text_stream yields only
+    text deltas; tool_use content blocks are collected internally and appear in
+    get_final_message().content exactly as in a non-streaming response.
 
     Retries on:
       - 429 RateLimitError      — API quota temporarily exhausted
@@ -344,9 +417,17 @@ def _call_with_retry(client: anthropic.Anthropic, **kwargs):
         anthropic.APIConnectionError,
     )
 
+    def _one_attempt() -> anthropic.types.Message:
+        if on_text_chunk is not None:
+            with client.messages.stream(**kwargs) as stream:
+                for delta in stream.text_stream:
+                    on_text_chunk(delta)
+                return stream.get_final_message()
+        return client.messages.create(**kwargs)
+
     for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
         try:
-            return client.messages.create(**kwargs)
+            return _one_attempt()
         except _retryable as exc:
             if isinstance(exc, anthropic.RateLimitError):
                 label = "rate-limited (429)"
@@ -358,7 +439,7 @@ def _call_with_retry(client: anthropic.Anthropic, **kwargs):
             time.sleep(delay)
 
     # Final attempt — if this raises, the exception propagates to the caller.
-    return client.messages.create(**kwargs)
+    return _one_attempt()
 
 
 # ── Token counting ─────────────────────────────────────────────────────────────

@@ -3,6 +3,7 @@ Entry point — run this to talk to your AI.
 Usage: python main.py
 """
 
+import asyncio
 import os
 import anthropic
 from rich.console import Console
@@ -29,23 +30,24 @@ def print_welcome():
     ))
 
 
-def ask_feedback(agent: CodingAgent):
+async def ask_feedback(agent: CodingAgent):
     """Ask user if the answer was correct. Core of auto-learning."""
     try:
-        feedback = Prompt.ask(
+        feedback = (await asyncio.to_thread(
+            Prompt.ask,
             "[dim]Was this correct? [Enter=yes / n=wrong / type a correction][/dim]",
-            default=""
-        ).strip()
+            default="",
+        )).strip()
 
         if feedback == "":
-            agent.learn_positive()
+            await agent.learn_positive()
             console.print("[dim]Noted as correct.[/dim]")
         elif feedback.lower() == "n":
             console.print("[dim]Noted as wrong. Type the correct answer next.[/dim]")
         else:
-            agent.learn_correction(feedback)
+            await agent.learn_correction(feedback)
             console.print("[dim]Correction saved. I will remember this.[/dim]")
-    except (KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
         pass
 
 
@@ -160,6 +162,20 @@ def handle_forget(keyword: str, memory: Memory):
     console.print(f"[green]Deleted {total} entries matching '{keyword}'.[/green]")
 
 
+def _stream_chunk(chunk: str) -> None:
+    """
+    Print one streaming text delta to the terminal as it arrives.
+
+    markup=False  — prevents Rich from interpreting [...] as markup tags,
+                    which is critical because code output regularly contains
+                    square brackets (list literals, ANSI escapes, log lines…).
+    highlight=False — suppresses Rich's automatic syntax colouring so raw
+                      text is printed without any extra processing overhead.
+    end=""        — no newline; deltas arrive mid-sentence and must be joined.
+    """
+    console.print(chunk, end="", markup=False, highlight=False)
+
+
 def _render_tool_result(tool_name: str, result: dict) -> None:
     """Render a single tool result as a Rich Panel."""
     text = (
@@ -185,7 +201,7 @@ def _render_tool_result(tool_name: str, result: dict) -> None:
         console.print(f"[dim][{tool_name}] → {'ok' if success else 'failed'}[/dim]")
 
 
-def main():
+async def main():
     print_welcome()
     agent = CodingAgent()
 
@@ -208,8 +224,8 @@ def main():
                     if is_continuation
                     else "\n[bold green]You[/bold green]"
                 )
-                pending_input = Prompt.ask(prompt).strip()
-            except (KeyboardInterrupt, EOFError):
+                pending_input = (await asyncio.to_thread(Prompt.ask, prompt)).strip()
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
                 console.print("\n[dim]Goodbye.[/dim]")
                 break
 
@@ -230,7 +246,7 @@ def main():
                     continue
 
                 if pending_input.lower() == "stats":
-                    stats = agent.memory_stats()
+                    stats = await agent.memory_stats()
                     console.print(
                         f"[dim]Conversations: {stats['conversations']} | "
                         f"Knowledge: {stats['knowledge_chunks']} | "
@@ -240,12 +256,16 @@ def main():
                     continue
 
                 if pending_input.startswith("/learn"):
-                    handle_learn(pending_input[len("/learn"):].strip(), agent.memory)
+                    await asyncio.to_thread(
+                        handle_learn, pending_input[len("/learn"):].strip(), agent.memory
+                    )
                     pending_input = None
                     continue
 
                 if pending_input.startswith("/forget"):
-                    handle_forget(pending_input[len("/forget"):].strip(), agent.memory)
+                    await asyncio.to_thread(
+                        handle_forget, pending_input[len("/forget"):].strip(), agent.memory
+                    )
                     pending_input = None
                     continue
 
@@ -253,20 +273,31 @@ def main():
         console.print(f"\n[bold cyan]{AI_NAME}[/bold cyan]")
         try:
             if is_continuation:
-                outcome = agent.continue_with(
+                outcome = await agent.continue_with(
                     pending_input,
                     on_tool_result=_render_tool_result,
+                    on_text_chunk=_stream_chunk,
                 )
             else:
-                outcome = agent.run_task(
+                outcome = await agent.run_task(
                     pending_input,
                     on_tool_result=_render_tool_result,
+                    on_text_chunk=_stream_chunk,
                 )
 
             pending_input   = None   # consumed
             is_continuation = False
 
-            console.print(Markdown(outcome.response))
+            # End the streamed-text line before printing anything else.
+            # (A no-op blank line when the model emitted only tool calls.)
+            console.print()
+
+            # Render the final response as Markdown only when it was NOT already
+            # streamed token-by-token.  Currently this applies exclusively to
+            # finish_task summaries, which arrive as a tool-argument string rather
+            # than as text-stream deltas and therefore need explicit rendering.
+            if not outcome.was_streamed:
+                console.print(Markdown(outcome.response))
 
             if outcome.reason == "needs_input":
                 # AI paused mid-task — show its question, then loop back to
@@ -297,9 +328,13 @@ def main():
             else:
                 # "done" or "limit_reached" — task complete.
                 console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
-                ask_feedback(agent)
+                await ask_feedback(agent)
                 # is_continuation=False, pending_input=None → asks for next task
 
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            console.print("\n[dim]Interrupted.[/dim]")
+            is_continuation = False
+            pending_input   = None
         except anthropic.AuthenticationError:
             console.print("[bold red]Authentication failed.[/bold red] Check your ANTHROPIC_API_KEY in .env")
             is_continuation = False
@@ -323,4 +358,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

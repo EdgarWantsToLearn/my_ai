@@ -47,6 +47,7 @@ import subprocess
 import os
 import sys
 import tempfile
+import threading
 import uuid
 
 from config import AUTO_RUN_DANGEROUS_TOOLS
@@ -766,6 +767,11 @@ class SecurityManager:
             "request_input":          request_input,
             "update_plan":            update_plan,
         }
+        # Serialises _log_autonomous() and _confirm() when multiple DANGEROUS
+        # tools are dispatched concurrently from _agentic_loop's thread pool.
+        # Prevents interleaved audit-log lines (AUTO mode) and ensures the user
+        # receives one clean prompt at a time (manual-approval mode).
+        self._output_lock = threading.Lock()
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -820,67 +826,74 @@ class SecurityManager:
         """
         Print an audit line when a DANGEROUS tool runs autonomously
         (AUTO_RUN_DANGEROUS_TOOLS=True).  No user input is requested.
+        Held under _output_lock so concurrent calls from the thread pool
+        do not interleave their output lines.
         """
         separator = "─" * 60
-        print(f"\n[SecurityManager] AUTO executing DANGEROUS tool: '{tool_name}'")
-        print(separator)
-        if tool_name == "run_code":
-            lang = kwargs.get("language", "python")
-            code = kwargs.get("code", "")
-            print(f"Language : {lang}")
-            print(code)
-        elif tool_name == "write_file":
-            path    = kwargs.get("path", "")
-            content = kwargs.get("content", "")
-            print(f"  path  = {path}")
-            print(f"  bytes = {len(content.encode('utf-8'))}")
-            diff = _compute_diff(path, content)
-            print("Diff (unified):")
-            print(diff)
-        else:
-            for key, val in kwargs.items():
-                preview = str(val)
-                if len(preview) > 300:
-                    preview = preview[:300] + "…"
-                print(f"  {key} = {preview}")
-        print(separator)
+        with self._output_lock:
+            print(f"\n[SecurityManager] AUTO executing DANGEROUS tool: '{tool_name}'")
+            print(separator)
+            if tool_name == "run_code":
+                lang = kwargs.get("language", "python")
+                code = kwargs.get("code", "")
+                print(f"Language : {lang}")
+                print(code)
+            elif tool_name == "write_file":
+                path    = kwargs.get("path", "")
+                content = kwargs.get("content", "")
+                print(f"  path  = {path}")
+                print(f"  bytes = {len(content.encode('utf-8'))}")
+                diff = _compute_diff(path, content)
+                print("Diff (unified):")
+                print(diff)
+            else:
+                for key, val in kwargs.items():
+                    preview = str(val)
+                    if len(preview) > 300:
+                        preview = preview[:300] + "…"
+                    print(f"  {key} = {preview}")
+            print(separator)
 
     def _confirm(self, tool_name: str, kwargs: dict) -> bool:
         """
         Print the tool name and its arguments, then ask for y/n approval.
         For run_code, the code block is displayed verbatim for easy review.
+        Held under _output_lock so concurrent DANGEROUS calls from the thread
+        pool are serialised: the user receives one clean prompt at a time and
+        stdin is never consumed by two threads simultaneously.
         """
         separator = "─" * 60
-        print(f"\n[SecurityManager] DANGEROUS tool requested: '{tool_name}'")
-        print(separator)
+        with self._output_lock:
+            print(f"\n[SecurityManager] DANGEROUS tool requested: '{tool_name}'")
+            print(separator)
 
-        if tool_name == "run_code":
-            lang = kwargs.get("language", "python")
-            code = kwargs.get("code", "")
-            print(f"Language : {lang}")
-            print(code)
-        elif tool_name == "write_file":
-            path     = kwargs.get("path", "")
-            content  = kwargs.get("content", "")
-            print(f"  path  = {path}")
-            print(f"  bytes = {len(content.encode('utf-8'))}")
-            print()
-            diff = _compute_diff(path, content)
-            print("Diff (unified):")
-            print(diff)
-        else:
-            for key, val in kwargs.items():
-                preview = str(val)
-                if len(preview) > 300:
-                    preview = preview[:300] + "…"
-                print(f"  {key} = {preview}")
+            if tool_name == "run_code":
+                lang = kwargs.get("language", "python")
+                code = kwargs.get("code", "")
+                print(f"Language : {lang}")
+                print(code)
+            elif tool_name == "write_file":
+                path     = kwargs.get("path", "")
+                content  = kwargs.get("content", "")
+                print(f"  path  = {path}")
+                print(f"  bytes = {len(content.encode('utf-8'))}")
+                print()
+                diff = _compute_diff(path, content)
+                print("Diff (unified):")
+                print(diff)
+            else:
+                for key, val in kwargs.items():
+                    preview = str(val)
+                    if len(preview) > 300:
+                        preview = preview[:300] + "…"
+                    print(f"  {key} = {preview}")
 
-        print(separator)
-        try:
-            answer = input("Allow execution? [y/N]: ").strip().lower()
-        except (KeyboardInterrupt, EOFError):
-            print("\n[SecurityManager] Cancelled.")
-            return False
+            print(separator)
+            try:
+                answer = input("Allow execution? [y/N]: ").strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("\n[SecurityManager] Cancelled.")
+                return False
         return answer in ("y", "yes")
 
     def register(self, name: str, fn: object, dangerous: bool = True):
