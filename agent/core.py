@@ -1,10 +1,9 @@
 import asyncio
 import json
-import time
 import anthropic
 from dataclasses import dataclass, field
 from config import (
-    ANTHROPIC_API_KEY, MODEL, SYSTEM_PROMPT, AI_NAME,
+    ANTHROPIC_API_KEY, MODEL_SMART, MODEL_FAST, SYSTEM_PROMPT, AI_NAME,
     RAG_TOTAL_BUDGET, RAG_SYSTEM_RESERVE, RAG_MAX_PAST, RAG_FETCH_PAST,
     MAX_TOOL_CALLS, MAX_AUTONOMOUS_STEPS,
 )
@@ -101,11 +100,13 @@ class CodingAgent:
         )
 
         # 3. Prune context to stay under token budget.
-        # Run in a thread: _count_tokens (tiktoken) and summarize_old_exchange
-        # (ChromaDB write) inside _prune_context are both blocking.
-        corrections, knowledge_chunks, past_exchanges = await asyncio.to_thread(
-            _prune_context, corrections, knowledge_chunks, past_exchanges,
+        # _prune_context is now async: it counts tokens via the native API
+        # (all items concurrently) and wraps the blocking summarize_old_exchange
+        # ChromaDB calls in asyncio.to_thread() internally.
+        corrections, knowledge_chunks, past_exchanges = await _prune_context(
+            corrections, knowledge_chunks, past_exchanges,
             memory=self.memory,
+            client=self.client,
         )
 
         # 4. Build context block (corrections injected at top)
@@ -120,7 +121,7 @@ class CodingAgent:
         response = await _call_with_retry(
             self.client,
             on_text_chunk=self._on_text_chunk,
-            model=MODEL,
+            model=MODEL_SMART,
             max_tokens=8096,
             system=self._build_system_prompt(),
             messages=self.history,
@@ -201,7 +202,7 @@ class CodingAgent:
         response = await _call_with_retry(
             self.client,
             on_text_chunk=self._on_text_chunk,
-            model=MODEL,
+            model=MODEL_FAST,
             max_tokens=8096,
             system=self._build_system_prompt(),
             messages=self.history,
@@ -387,7 +388,7 @@ class CodingAgent:
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _call_with_retry(client: anthropic.Anthropic, on_text_chunk=None, **kwargs):
+async def _call_with_retry(client: anthropic.AsyncAnthropic, on_text_chunk=None, **kwargs):
     """
     Call the Anthropic API with exponential backoff retry.
 
@@ -417,17 +418,17 @@ def _call_with_retry(client: anthropic.Anthropic, on_text_chunk=None, **kwargs):
         anthropic.APIConnectionError,
     )
 
-    def _one_attempt() -> anthropic.types.Message:
+    async def _one_attempt() -> anthropic.types.Message:
         if on_text_chunk is not None:
-            with client.messages.stream(**kwargs) as stream:
-                for delta in stream.text_stream:
+            async with client.messages.stream(**kwargs) as stream:
+                async for delta in stream.text_stream:
                     on_text_chunk(delta)
-                return stream.get_final_message()
-        return client.messages.create(**kwargs)
+                return await stream.get_final_message()
+        return await client.messages.create(**kwargs)
 
     for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
         try:
-            return _one_attempt()
+            return await _one_attempt()
         except _retryable as exc:
             if isinstance(exc, anthropic.RateLimitError):
                 label = "rate-limited (429)"
@@ -436,10 +437,10 @@ def _call_with_retry(client: anthropic.Anthropic, on_text_chunk=None, **kwargs):
             else:
                 label = "connection error"
             print(f"[retry] Attempt {attempt} failed — {label}. Retrying in {delay}s…", flush=True)
-            time.sleep(delay)
+            await asyncio.sleep(delay)
 
     # Final attempt — if this raises, the exception propagates to the caller.
-    return _one_attempt()
+    return await _one_attempt()
 
 
 # ── Token counting ─────────────────────────────────────────────────────────────
@@ -460,11 +461,12 @@ def _get_encoder():
     return _tiktoken_encoder
 
 
-def _count_tokens(text: str) -> int:
+def _count_tokens_tiktoken(text: str) -> int:
     """
-    Count tokens using tiktoken (cl100k_base ≈ Claude's tokeniser).
+    Offline token estimate using tiktoken (cl100k_base ≈ Claude's tokeniser).
     Falls back to len(text) // 3 if tiktoken is not installed (conservative
     estimate — Python averages ~3.2 chars/token; // 4 under-estimates by ~20%).
+    Used as a fallback when the native API count fails.
     """
     enc = _get_encoder()
     if enc is not None:
@@ -475,14 +477,34 @@ def _count_tokens(text: str) -> int:
     return max(1, len(text) // 3)
 
 
+async def _count_tokens_native(text: str, client: anthropic.AsyncAnthropic) -> int:
+    """
+    Count tokens via Anthropic's native count_tokens API.
+
+    Wraps the text in a single user message so the API returns the exact token
+    count Claude would charge for that content.  Falls back to tiktoken (then
+    the character estimate) if the API call fails for any reason — network error,
+    SDK version that predates the endpoint, or transient server fault.
+    """
+    try:
+        result = await client.messages.count_tokens(
+            model=MODEL_SMART,
+            messages=[{"role": "user", "content": text}],
+        )
+        return result.input_tokens
+    except Exception:
+        return _count_tokens_tiktoken(text)
+
+
 # ── Slot-based context pruner ──────────────────────────────────────────────────
 
-def _prune_context(
+async def _prune_context(
     corrections: list,
     knowledge: list,
     past: list,
     max_tokens: int = _TOTAL_BUDGET,
     memory=None,
+    client: anthropic.AsyncAnthropic | None = None,
 ) -> tuple[list, list, list]:
     """
     Slot-based context window manager.
@@ -497,6 +519,11 @@ def _prune_context(
     If budget is tight, Priority 4 (knowledge) is dropped first, then the
     oldest Priority 3 exchanges, while Priority 2 (corrections) is always kept.
 
+    client (optional): AsyncAnthropic instance.  When provided, token counts are
+    obtained from the native Anthropic count_tokens API (exact) with all items
+    counted concurrently via asyncio.gather() before the selection pass.
+    Falls back to tiktoken (then char estimate) if any individual count fails.
+
     memory (optional): Memory instance.  When provided, every exchange that
     falls beyond the _MAX_PAST hard cap is condensed by
     memory.summarize_old_exchange() and stored in the knowledge collection
@@ -504,17 +531,36 @@ def _prune_context(
     """
     available = max_tokens - _SYSTEM_RESERVE   # e.g. 3,500 usable tokens
 
+    # ── Count all tokens upfront, concurrently ─────────────────────────────────
+    # Flat list lets us fire one asyncio.gather() for everything instead of
+    # making sequential API calls inside the budget loops below.
+    all_texts = list(corrections) + list(knowledge) + list(past)
+    if all_texts:
+        if client is not None:
+            raw_counts = list(await asyncio.gather(
+                *(_count_tokens_native(t, client) for t in all_texts)
+            ))
+        else:
+            raw_counts = [_count_tokens_tiktoken(t) for t in all_texts]
+    else:
+        raw_counts = []
+
+    n_corr = len(corrections)
+    n_know = len(knowledge)
+    corr_costs = raw_counts[:n_corr]
+    know_costs = raw_counts[n_corr:n_corr + n_know]
+    past_costs = raw_counts[n_corr + n_know:]
+
     # ── Priority 2: Corrections — always kept in full ──────────────────────────
     kept_corrections = list(corrections)
-    used = sum(_count_tokens(t) for t in kept_corrections)
+    used = sum(corr_costs)
 
     # ── Priority 3: Conversations — newest-first, cap at _MAX_PAST ─────────────
     # past[] is recency-biased (newest / most relevant first after reranking).
     # Iterating front-to-back naturally keeps the freshest exchanges and drops
     # the oldest ones once the budget is exhausted.
     kept_past = []
-    for entry in past[:_MAX_PAST]:
-        cost = _count_tokens(entry)
+    for entry, cost in zip(past[:_MAX_PAST], past_costs[:_MAX_PAST]):
         if used + cost <= available:
             kept_past.append(entry)
             used += cost
@@ -525,14 +571,15 @@ def _prune_context(
     # past[_MAX_PAST:] are exchanges that will never fit in the active window.
     # Compress each one into a short digest saved to the knowledge collection so
     # their content stays semantically searchable in future turns.
-    if memory is not None:
-        for dropped in past[_MAX_PAST:]:
-            memory.summarize_old_exchange(dropped)
+    if memory is not None and len(past) > _MAX_PAST:
+        await asyncio.gather(*(
+            asyncio.to_thread(memory.summarize_old_exchange, dropped)
+            for dropped in past[_MAX_PAST:]
+        ))
 
     # ── Priority 4: Knowledge — fill whatever budget remains ───────────────────
     kept_knowledge = []
-    for chunk in knowledge:
-        cost = _count_tokens(chunk)
+    for chunk, cost in zip(knowledge, know_costs):
         if used + cost <= available:
             kept_knowledge.append(chunk)
             used += cost
@@ -546,14 +593,22 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
     parts = []
 
     if corrections:
+        wrapped = "\n---\n".join(
+            f"<retrieved_correction>\n{c}\n</retrieved_correction>" for c in corrections
+        )
         parts.append(
-            "### CORRECTIONS (highest priority — apply these first)\n"
-            + "\n---\n".join(corrections)
+            "### CORRECTIONS (highest priority — apply these first)\n" + wrapped
         )
     if knowledge:
-        parts.append("### Relevant knowledge\n" + "\n---\n".join(knowledge))
+        wrapped = "\n---\n".join(
+            f"<retrieved_knowledge>\n{k}\n</retrieved_knowledge>" for k in knowledge
+        )
+        parts.append("### Relevant knowledge\n" + wrapped)
     if past:
-        parts.append("### Relevant past exchanges\n" + "\n---\n".join(past))
+        wrapped = "\n---\n".join(
+            f"<retrieved_past_exchange>\n{p}\n</retrieved_past_exchange>" for p in past
+        )
+        parts.append("### Relevant past exchanges\n" + wrapped)
 
     return "\n\n".join(parts)
 

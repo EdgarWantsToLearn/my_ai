@@ -17,7 +17,7 @@ Usage: python -m pytest test_main.py -v
 """
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from agent.core import CodingAgent, TaskOutcome
 from config import MAX_AUTONOMOUS_STEPS
@@ -71,17 +71,26 @@ def _multi_tool_response(tools: list) -> MagicMock:
 
 # ── Base test class ─────────────────────────────────────────────────────────────
 
-class AgentTestBase(unittest.TestCase):
+class AgentTestBase(unittest.IsolatedAsyncioTestCase):
     """
-    Patches three external dependencies before each test:
+    Patches four external dependencies before each test:
 
-      agent.core.Memory            — no ChromaDB / filesystem access
-      agent.core.load_plan         — no data/active_plan.json access
-      agent.core._call_with_retry  — no Anthropic API calls
-      agent.core.security          — no real tool execution
+      agent.core.anthropic.AsyncAnthropic — no real Anthropic client created
+      agent.core.Memory                   — no ChromaDB / filesystem access
+      agent.core.load_plan                — no data/active_plan.json access
+      agent.core._call_with_retry         — no Anthropic API calls (AsyncMock)
+      agent.core.security                 — no real tool execution
     """
 
     def setUp(self):
+        # ── AsyncAnthropic client ──────────────────────────────────────────────
+        # Prevents the real AsyncAnthropic constructor from running.
+        # _call_with_retry is mocked separately; the client object itself is
+        # never used directly in these tests (memory always returns empty lists,
+        # so _count_tokens_native is never called).
+        self.anthropic_patcher = patch("agent.core.anthropic.AsyncAnthropic")
+        self.mock_anthropic = self.anthropic_patcher.start()
+
         # ── Memory (ChromaDB) ──────────────────────────────────────────────────
         self.memory_patcher = patch("agent.core.Memory")
         MockMemory = self.memory_patcher.start()
@@ -101,18 +110,25 @@ class AgentTestBase(unittest.TestCase):
         self.mock_load_plan = self.plan_patcher.start()
 
         # ── Anthropic API ─────────────────────────────────────────────────────
-        # Patching _call_with_retry lets us control every API response while
-        # skipping retry delays entirely.
-        self.api_patcher = patch("agent.core._call_with_retry")
+        # AsyncMock is required because _call_with_retry is async def and is
+        # called with `await _call_with_retry(...)` inside chat() / _continue().
+        # side_effect / return_value behave identically to MagicMock, but each
+        # call returns a coroutine that resolves to the configured value.
+        self.api_patcher = patch(
+            "agent.core._call_with_retry", new_callable=AsyncMock
+        )
         self.mock_api = self.api_patcher.start()
 
         # ── Security / tool execution ─────────────────────────────────────────
+        # security.call() is a sync function run via asyncio.to_thread(); a
+        # plain MagicMock is the correct choice here.
         self.security_patcher = patch("agent.core.security")
         self.mock_security = self.security_patcher.start()
 
         self.agent = CodingAgent()
 
     def tearDown(self):
+        self.anthropic_patcher.stop()
         self.memory_patcher.stop()
         self.plan_patcher.stop()
         self.api_patcher.stop()
@@ -127,27 +143,27 @@ class TestSimpleTextResponse(AgentTestBase):
     run_task() must return immediately with reason='done'.
     """
 
-    def test_returns_done_with_model_text(self):
+    async def test_returns_done_with_model_text(self):
         self.mock_api.side_effect = [_text_response("The answer is 42.")]
 
-        outcome = self.agent.run_task("What is the answer?")
+        outcome = await self.agent.run_task("What is the answer?")
 
         self.assertIsInstance(outcome, TaskOutcome)
         self.assertEqual(outcome.reason, "done")
         self.assertEqual(outcome.response, "The answer is 42.")
 
-    def test_api_called_exactly_once(self):
+    async def test_api_called_exactly_once(self):
         self.mock_api.side_effect = [_text_response("Hello!")]
 
-        self.agent.run_task("Hi")
+        await self.agent.run_task("Hi")
 
         # chat() makes one API call; no _continue() needed when there are no tools.
         self.assertEqual(self.mock_api.call_count, 1)
 
-    def test_no_tool_calls_made(self):
+    async def test_no_tool_calls_made(self):
         self.mock_api.side_effect = [_text_response("Here is the answer.")]
 
-        self.agent.run_task("Explain recursion.")
+        await self.agent.run_task("Explain recursion.")
 
         self.mock_security.call.assert_not_called()
 
@@ -176,25 +192,25 @@ class TestAgenticLoopToolCall(AgentTestBase):
             "content": "# main.py\nif __name__ == '__main__': ...",
         }
 
-    def test_returns_done_with_final_text(self):
-        outcome = self.agent.run_task("Read main.py and summarise it.")
+    async def test_returns_done_with_final_text(self):
+        outcome = await self.agent.run_task("Read main.py and summarise it.")
 
         self.assertEqual(outcome.reason, "done")
         self.assertEqual(outcome.response, "The file contains the main entry point.")
 
-    def test_api_called_twice(self):
-        self.agent.run_task("Read main.py and summarise it.")
+    async def test_api_called_twice(self):
+        await self.agent.run_task("Read main.py and summarise it.")
 
         # chat() + one _continue() after injecting the tool result.
         self.assertEqual(self.mock_api.call_count, 2)
 
-    def test_tool_executed_with_correct_arguments(self):
-        self.agent.run_task("Read main.py and summarise it.")
+    async def test_tool_executed_with_correct_arguments(self):
+        await self.agent.run_task("Read main.py and summarise it.")
 
         self.mock_security.call.assert_called_once_with("read_file", path="main.py")
 
-    def test_tool_result_injected_into_history(self):
-        self.agent.run_task("Read main.py and summarise it.")
+    async def test_tool_result_injected_into_history(self):
+        await self.agent.run_task("Read main.py and summarise it.")
 
         # History: [user, assistant(tool_use), user(tool_result), assistant(text)]
         roles = [turn["role"] for turn in self.agent.history]
@@ -226,22 +242,24 @@ class TestFinishTaskStopsLoop(AgentTestBase):
             "summary": "All steps completed.",
         }
 
-    def test_returns_done_with_finish_summary(self):
-        outcome = self.agent.run_task("Do the task.")
+    async def test_returns_done_with_finish_summary(self):
+        outcome = await self.agent.run_task("Do the task.")
 
         self.assertEqual(outcome.reason, "done")
         self.assertEqual(outcome.response, "All steps completed.")
 
-    def test_no_second_api_call_after_finish_task(self):
-        self.agent.run_task("Do the task.")
+    async def test_no_second_api_call_after_finish_task(self):
+        await self.agent.run_task("Do the task.")
 
         # Only chat() is called — no _continue() because finish_task exits first.
         self.assertEqual(self.mock_api.call_count, 1)
 
-    def test_finish_task_tool_was_executed(self):
-        self.agent.run_task("Do the task.")
+    async def test_finish_task_tool_was_executed(self):
+        await self.agent.run_task("Do the task.")
 
-        self.mock_security.call.assert_called_once_with("finish_task", summary="All steps completed.")
+        self.mock_security.call.assert_called_once_with(
+            "finish_task", summary="All steps completed."
+        )
 
 
 # ── Test 4: request_input pauses; continue_with resumes ─────────────────────────
@@ -270,43 +288,43 @@ class TestRequestInputAndContinueWith(AgentTestBase):
             "question": "Which file should I read?",
         }
 
-    def test_run_task_pauses_with_needs_input(self):
-        outcome = self.agent.run_task("Analyse the project.")
+    async def test_run_task_pauses_with_needs_input(self):
+        outcome = await self.agent.run_task("Analyse the project.")
 
         self.assertEqual(outcome.reason, "needs_input")
         self.assertEqual(outcome.question, "Which file should I read?")
 
-    def test_pending_tool_outputs_buffered(self):
-        self.agent.run_task("Analyse the project.")
+    async def test_pending_tool_outputs_buffered(self):
+        await self.agent.run_task("Analyse the project.")
 
         # One tool_result dict must be buffered for continue_with().
         self.assertEqual(len(self.agent._pending_tool_outputs), 1)
         self.assertEqual(self.agent._pending_tool_outputs[0]["type"], "tool_result")
         self.assertEqual(self.agent._pending_tool_outputs[0]["tool_use_id"], "tu_3")
 
-    def test_continue_with_resumes_and_returns_done(self):
-        self.agent.run_task("Analyse the project.")
+    async def test_continue_with_resumes_and_returns_done(self):
+        await self.agent.run_task("Analyse the project.")
 
-        outcome = self.agent.continue_with("Read config.py please.")
+        outcome = await self.agent.continue_with("Read config.py please.")
 
         self.assertEqual(outcome.reason, "done")
         self.assertEqual(outcome.response, "Got it, reading config.py now.")
 
-    def test_pending_buffer_drained_after_continue_with(self):
-        self.agent.run_task("Analyse the project.")
-        self.agent.continue_with("Read config.py please.")
+    async def test_pending_buffer_drained_after_continue_with(self):
+        await self.agent.run_task("Analyse the project.")
+        await self.agent.continue_with("Read config.py please.")
 
         self.assertEqual(self.agent._pending_tool_outputs, [])
 
-    def test_circuit_breaker_reset_after_human_intervenes(self):
-        self.agent.run_task("Analyse the project.")
-        self.agent.continue_with("Read config.py please.")
+    async def test_circuit_breaker_reset_after_human_intervenes(self):
+        await self.agent.run_task("Analyse the project.")
+        await self.agent.continue_with("Read config.py please.")
 
         self.assertEqual(self.agent._autonomous_steps, 0)
 
-    def test_combined_user_turn_contains_tool_result_and_reply(self):
-        self.agent.run_task("Analyse the project.")
-        self.agent.continue_with("Read config.py please.")
+    async def test_combined_user_turn_contains_tool_result_and_reply(self):
+        await self.agent.run_task("Analyse the project.")
+        await self.agent.continue_with("Read config.py please.")
 
         # History: [user, assistant(tool_use), user(tool_result+text), assistant(text)]
         combined_turn = self.agent.history[2]["content"]
@@ -324,7 +342,7 @@ class TestCircuitBreaker(AgentTestBase):
     without calling finish_task or request_input.
     """
 
-    def test_circuit_breaker_fires_after_limit(self):
+    async def test_circuit_breaker_fires_after_limit(self):
         # Use a tiny limit so the test doesn't need many iterations.
         with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
             # Every API call returns a tool_use block — the loop never escapes.
@@ -336,22 +354,22 @@ class TestCircuitBreaker(AgentTestBase):
                 "output": "hello",
             }
 
-            outcome = self.agent.run_task("Loop forever.")
+            outcome = await self.agent.run_task("Loop forever.")
 
         self.assertEqual(outcome.reason, "circuit_breaker")
 
-    def test_autonomous_steps_counter_exceeds_limit(self):
+    async def test_autonomous_steps_counter_exceeds_limit(self):
         with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
                 "tu_loop", "run_code", {"code": "x = 1"}
             )
             self.mock_security.call.return_value = {"success": True, "output": ""}
 
-            self.agent.run_task("Loop forever.")
+            await self.agent.run_task("Loop forever.")
 
         self.assertGreater(self.agent._autonomous_steps, 2)
 
-    def test_circuit_breaker_counts_multi_block_responses(self):
+    async def test_circuit_breaker_counts_multi_block_responses(self):
         """
         A response with N tool_use blocks consumes N steps at once.
         A two-block response must saturate a limit of 1 on the first iteration.
@@ -363,23 +381,23 @@ class TestCircuitBreaker(AgentTestBase):
             ])
             self.mock_security.call.return_value = {"success": True, "content": ""}
 
-            outcome = self.agent.run_task("Read two files at once.")
+            outcome = await self.agent.run_task("Read two files at once.")
 
         self.assertEqual(outcome.reason, "circuit_breaker")
         # Both blocks counted: _autonomous_steps == 2 > 1.
         self.assertEqual(self.agent._autonomous_steps, 2)
 
-    def test_circuit_breaker_resets_on_new_run_task(self):
+    async def test_circuit_breaker_resets_on_new_run_task(self):
         with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
                 "tu_loop", "run_code", {"code": "x = 1"}
             )
             self.mock_security.call.return_value = {"success": True, "output": ""}
-            self.agent.run_task("Loop forever.")
+            await self.agent.run_task("Loop forever.")
 
         # After circuit breaker fires, starting a fresh task resets the counter.
         self.mock_api.side_effect = [_text_response("Fresh start.")]
-        outcome = self.agent.run_task("New task.")
+        outcome = await self.agent.run_task("New task.")
 
         self.assertEqual(self.agent._autonomous_steps, 0)
         self.assertEqual(outcome.reason, "done")

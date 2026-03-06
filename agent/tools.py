@@ -19,6 +19,7 @@ Direct calls to tool functions are for testing only.
 Tool classification
 -------------------
   SAFE      scan_project_structure, lint_code, list_files, read_file — sandboxed, read-only; run automatically
+            search_web     — read-only HTTP GET to DuckDuckGo Instant Answer API; no auth required
             finish_task    — explicit task-completion signal; no side-effects
             request_input  — mid-task human-clarification signal; no side-effects
             update_plan    — persists the agent's active task plan to disk (data/active_plan.json) atomically
@@ -43,6 +44,7 @@ Large output protection
 
 import difflib
 import json
+import requests
 import subprocess
 import os
 import sys
@@ -713,6 +715,79 @@ def lint_code(code: str) -> dict:
             pass
 
 
+# ── Web search ─────────────────────────────────────────────────────────────────
+
+_DUCKDUCKGO_URL = "https://api.duckduckgo.com/"
+_SEARCH_TIMEOUT = 10  # seconds
+
+
+def search_web(query: str) -> dict:
+    """
+    Query the DuckDuckGo Instant Answer API and return the top result.
+
+    Response priority
+    -----------------
+    1. AbstractText  — Wikipedia / Wikidata summary (best for factual queries)
+    2. Answer        — instant answer widget (e.g. calculator, unit conversions)
+    3. RelatedTopics — first relevant snippet when no direct answer exists
+
+    SAFE: read-only HTTP GET; no credentials required; no filesystem access.
+    The 'skip_disambig=1' parameter resolves disambiguation pages automatically.
+    """
+    if not query or not query.strip():
+        return {"success": False, "error": "Query must not be empty."}
+
+    try:
+        response = requests.get(
+            _DUCKDUCKGO_URL,
+            params={
+                "q":            query.strip(),
+                "format":       "json",
+                "no_html":      "1",
+                "skip_disambig": "1",
+            },
+            headers={"User-Agent": "my-ai-agent/1.0"},
+            timeout=_SEARCH_TIMEOUT,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except requests.exceptions.Timeout:
+        return {"success": False, "error": f"Search timed out after {_SEARCH_TIMEOUT}s."}
+    except requests.exceptions.ConnectionError:
+        return {"success": False, "error": "Could not connect to DuckDuckGo. Check internet connection."}
+    except requests.exceptions.HTTPError as e:
+        return {"success": False, "error": f"HTTP error: {e}"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+    abstract = data.get("AbstractText", "").strip()
+    source   = data.get("AbstractSource", "").strip()
+    url      = data.get("AbstractURL", "").strip()
+    answer   = data.get("Answer", "").strip()
+
+    if abstract:
+        attribution = f"{source} — {url}" if source and url else (url or source)
+        return {"success": True, "answer": abstract, "source": attribution}
+
+    if answer:
+        return {"success": True, "answer": answer, "source": ""}
+
+    # Fall back to the first related-topic snippet (skip section-header dicts).
+    topics = [
+        t.get("Text", "").strip()
+        for t in data.get("RelatedTopics", [])
+        if isinstance(t, dict) and t.get("Text")
+    ]
+    if topics:
+        return {"success": True, "answer": topics[0], "source": ""}
+
+    return {
+        "success": True,
+        "answer":  f"No instant answer found for '{query}'. Try a more specific query.",
+        "source":  "",
+    }
+
+
 # ── SecurityManager ────────────────────────────────────────────────────────────
 
 class SecurityManager:
@@ -742,7 +817,7 @@ class SecurityManager:
     # Auto-run without asking the user.
     SAFE: frozenset[str] = frozenset({
         "scan_project_structure", "lint_code", "list_files", "read_file",
-        "finish_task", "request_input", "update_plan",
+        "search_web", "finish_task", "request_input", "update_plan",
     })
 
     # Must receive explicit y/yes before executing.
@@ -763,6 +838,7 @@ class SecurityManager:
             "read_file":              read_file,
             "list_files":             list_files,
             "write_file":             write_file,
+            "search_web":             search_web,
             "finish_task":            finish_task,
             "request_input":          request_input,
             "update_plan":            update_plan,
@@ -921,6 +997,7 @@ TOOLS = {
     "read_file":              read_file,
     "list_files":             list_files,
     "write_file":             write_file,
+    "search_web":             search_web,
     "finish_task":            finish_task,
     "request_input":          request_input,
     "update_plan":            update_plan,
@@ -1088,6 +1165,27 @@ TOOL_SCHEMAS: list[dict] = [
                 },
             },
             "required": ["content"],
+        },
+    },
+    {
+        "name": "search_web",
+        "description": (
+            "Query the DuckDuckGo Instant Answer API and return the top result. "
+            "Use this when the user asks about something not in your knowledge base, "
+            "or when you need up-to-date information such as current events, "
+            "latest library versions, or recent API changes. "
+            "Returns 'answer' (the result text) and 'source' (attribution URL). "
+            "SAFE: read-only HTTP GET, no credentials required."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query string (plain natural language or keywords).",
+                },
+            },
+            "required": ["query"],
         },
     },
 ]
