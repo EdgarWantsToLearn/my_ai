@@ -1,4 +1,4 @@
-'use client'
+﻿'use client'
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -15,7 +15,7 @@ import { ErrorCard } from '@/src/components/ErrorCard'
 import { StatusPill } from '@/src/components/StatusPill'
 import { ThinkingRow } from '@/src/components/ThinkingRow'
 
-// ── Presentation helpers (no state, no side-effects) ──────────────────────────
+// â”€â”€ Presentation helpers (no state, no side-effects) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 function timeGreeting() {
   const h = new Date().getHours()
@@ -30,7 +30,7 @@ const QUICK_ACTIONS = [
   { label: 'Debug',    prompt: 'Help me debug: ' },
 ]
 
-// 4-pointed sparkle — matches the Claude logo mark silhouette.
+// 4-pointed sparkle â€” matches the Claude logo mark silhouette.
 function StarburstIcon({ size = 36 }: { size?: number }) {
   return (
     <svg
@@ -48,7 +48,7 @@ function StarburstIcon({ size = 36 }: { size?: number }) {
   )
 }
 
-// ── Page ──────────────────────────────────────────────────────────────────────
+// â”€â”€ Page â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export default function ChatPage() {
   const [greeting, setGreeting] = useState('')
@@ -66,7 +66,7 @@ export default function ChatPage() {
 
     const apply = (mobile: boolean) => {
       setIsMobile(mobile)
-      // Desktop → open sidebar by default; mobile → keep closed
+      // Desktop â†’ open sidebar by default; mobile â†’ keep closed
       if (!mobile) setIsSidebarOpen(true)
       else setIsSidebarOpen(false)
     }
@@ -93,7 +93,7 @@ export default function ChatPage() {
   const activeConvIdRef = useRef<string | null>(null)
   activeConvIdRef.current = activeConvId
 
-  // ── Auto-save when agent goes idle and there are AI messages ──────────────
+  // â”€â”€ Auto-save when agent goes idle and there are AI messages â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   useEffect(() => {
     if (agentStatus !== 'idle') return
     const hasAi = messages.some((m) => m.kind === 'ai')
@@ -105,7 +105,7 @@ export default function ChatPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentStatus, messages])
 
-  // ── New conversation ───────────────────────────────────────────────────────
+  // â”€â”€ New conversation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const handleNew = () => {
     saveConversation(messages, activeConvId)
     setActiveConvId(null)
@@ -113,7 +113,7 @@ export default function ChatPage() {
     if (isMobile) setIsSidebarOpen(false)
   }
 
-  // ── Select past conversation ───────────────────────────────────────────────
+  // â”€â”€ Select past conversation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const handleSelectConv = (conv: { id: string; messages: Parameters<typeof loadConversation>[0] }) => {
     saveConversation(messages, activeConvId)
     loadConversation(conv.messages)
@@ -124,16 +124,16 @@ export default function ChatPage() {
   return (
     /*
      * Three-layer depth model (matches globals.css tokens):
-     *   bg-base     #1a1917  ← page canvas / message area
-     *   bg-surface  #242220  ← header + input bar (one step lighter)
-     *   bg-elevated #2d2b29  ← textarea, cards (two steps lighter)
+     *   bg-base     #1a1917  â† page canvas / message area
+     *   bg-surface  #242220  â† header + input bar (one step lighter)
+     *   bg-elevated #2d2b29  â† textarea, cards (two steps lighter)
      */
     <div className="flex flex-row h-screen bg-base overflow-hidden">
 
       {/*
        * Single <Sidebar> handles both modes internally:
-       *   mobile  → fixed inset-y-0 left-0 z-50, animates translateX
-       *   desktop → flex-shrink-0 in-flow,        animates width
+       *   mobile  â†’ fixed inset-y-0 left-0 z-50, animates translateX
+       *   desktop â†’ flex-shrink-0 in-flow,        animates width
        */}
       <Sidebar
         isOpen={isSidebarOpen}
@@ -145,7 +145,7 @@ export default function ChatPage() {
         onNew={handleNew}
       />
 
-      {/* Backdrop — mobile only, below the drawer (z-40), above the chat (z-10) */}
+      {/* Backdrop â€” mobile only, below the drawer (z-40), above the chat (z-10) */}
       <AnimatePresence>
         {isMobile && isSidebarOpen && (
           <motion.div
@@ -161,17 +161,39 @@ export default function ChatPage() {
         )}
       </AnimatePresence>
 
-      {/* ── Main column ──────────────────────────────────────────────────────── */}
+      {/* Mobile fallback toggle: keeps sidebar reachable on all devices */}
+      <AnimatePresence>
+        {isMobile && !isSidebarOpen && (
+          <motion.button
+            key="mobile-sidebar-fab"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 10 }}
+            transition={{ duration: 0.18 }}
+            onClick={() => setIsSidebarOpen(true)}
+            title="Open sidebar"
+            aria-label="Open sidebar"
+            className="fixed left-3 top-3 z-[45] w-11 h-11 rounded-full
+                       flex items-center justify-center
+                       bg-sidebar text-foreground border border-white/[0.14]
+                       shadow-[var(--shadow-primary)]"
+          >
+            <Menu size={19} />
+          </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* â”€â”€ Main column â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
       <div className="flex flex-col flex-1 min-w-0">
 
-        {/* ── Mobile header — rendered via JS state, not CSS breakpoints ──────── */}
+        {/* â”€â”€ Mobile header â€” rendered via JS state, not CSS breakpoints â”€â”€â”€â”€â”€â”€â”€â”€ */}
         {/*    CSS md: breakpoints are unreliable without a viewport meta tag    */}
         {isMobile && (
           <div className="flex flex-shrink-0 items-center justify-between
                           px-2 h-[52px] z-20
                           border-b border-white/[0.06] bg-surface">
 
-            {/* Hamburger — opens the sidebar drawer */}
+            {/* Hamburger â€” opens the sidebar drawer */}
             <button
               onClick={() => setIsSidebarOpen(true)}
               title="Open sidebar"
@@ -198,13 +220,13 @@ export default function ChatPage() {
           </div>
         )}
 
-        {/* ── Desktop header ─────────────────────────────────────────────────── */}
+        {/* â”€â”€ Desktop header â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
         {!isMobile && (
         <header className="flex flex-shrink-0 items-center justify-between px-3 h-[52px] z-20 border-b border-white/[0.06] bg-surface">
 
           <div className="flex items-center gap-1">
 
-            {/* ── Sidebar toggle ── */}
+            {/* â”€â”€ Sidebar toggle â”€â”€ */}
             <motion.button
               onClick={() => setIsSidebarOpen((v) => !v)}
               title={isSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
@@ -262,10 +284,10 @@ export default function ChatPage() {
         </header>
         )}
 
-        {/* ── Message list ──────────────────────────────────────────────────── */}
+        {/* â”€â”€ Message list â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
         <div className="flex-1 overflow-y-auto px-4 py-6 z-10 relative">
 
-          {/* ── Welcome / empty state ── */}
+          {/* â”€â”€ Welcome / empty state â”€â”€ */}
           {messages.length === 0 && (
             <motion.div
               initial={{ opacity: 0, y: 14 }}
@@ -282,7 +304,7 @@ export default function ChatPage() {
                   {greeting}
                 </h1>
                 <p className="text-sm text-hint max-w-[22rem] leading-relaxed mx-auto">
-                  Your autonomous coding agent — ready to&nbsp;build, debug,
+                  Your autonomous coding agent â€” ready to&nbsp;build, debug,
                   and&nbsp;explore.
                 </p>
               </div>
@@ -305,7 +327,7 @@ export default function ChatPage() {
             </motion.div>
           )}
 
-          {/* ── Message rows ── */}
+          {/* â”€â”€ Message rows â”€â”€ */}
           <div className="flex flex-col gap-4">
             <AnimatePresence initial={false}>
               {messages.map((msg) => (
@@ -327,7 +349,7 @@ export default function ChatPage() {
           <div ref={bottomRef} />
         </div>
 
-        {/* ── Input bar ─────────────────────────────────────────────────────── */}
+        {/* â”€â”€ Input bar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
         <div className="flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface">
 
           {/* Needs-input banner */}
@@ -345,7 +367,7 @@ export default function ChatPage() {
                            bg-amber-500/[0.07] border border-amber-500/20"
               >
                 <MessageSquare size={11} />
-                <span>Replying to agent&apos;s question — type your answer below</span>
+                <span>Replying to agent&apos;s question â€” type your answer below</span>
               </motion.div>
             )}
           </AnimatePresence>
@@ -372,8 +394,8 @@ export default function ChatPage() {
                   }
                 }}
                 placeholder={
-                  agentStatus === 'needs_input' ? 'Type your reply to the agent…'
-                    : wsStatus !== 'connected'  ? 'Connecting to agent server…'
+                  agentStatus === 'needs_input' ? 'Type your reply to the agentâ€¦'
+                    : wsStatus !== 'connected'  ? 'Connecting to agent serverâ€¦'
                     : 'How can I help you today?'
                 }
                 disabled={wsStatus !== 'connected'}
@@ -418,3 +440,6 @@ export default function ChatPage() {
     </div>
   )
 }
+
+
+
