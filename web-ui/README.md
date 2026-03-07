@@ -26,7 +26,7 @@ Example:
 NEXT_PUBLIC_WS_URL=ws://127.0.0.1:8000/ws
 ```
 
-If omitted, the app falls back to `<current-origin>/ws`.
+If omitted, the app uses smart fallback: in dev on `:3000`, it targets `ws://<same-host>:8000/ws`; otherwise it uses `<current-origin>/ws`.
 
 ## Quality Checks
 
@@ -35,3 +35,4 @@ npm run lint
 npm run test:run
 npm run build
 ```
+

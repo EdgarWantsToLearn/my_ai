@@ -9,7 +9,12 @@ export function resolveWsUrl(): string {
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${protocol}//${window.location.host}/ws`
+    const { hostname, host, port } = window.location
+
+    // Common local-dev setup: Next on :3000 and backend WS on :8000.
+    if (port === '3000') return `${protocol}//${hostname}:8000/ws`
+
+    return `${protocol}//${host}/ws`
   }
 
   return 'ws://127.0.0.1:8000/ws'

@@ -51,7 +51,16 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from agent.core import CodingAgent
-from config import ALLOW_MISSING_ORIGIN, CORS_ALLOWED_ORIGINS, SERVER_HOST, SERVER_PORT, SERVER_RELOAD, WS_SHARED_TOKEN
+from config import (
+    ALLOW_MISSING_ORIGIN,
+    APP_ENV,
+    CORS_ALLOWED_ORIGINS,
+    DEV_TRUST_ALL_ORIGINS,
+    SERVER_HOST,
+    SERVER_PORT,
+    SERVER_RELOAD,
+    WS_SHARED_TOKEN,
+)
 # â”€â”€ App setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 app = FastAPI(title="AI Agent WebSocket API", version="1.0.0")
@@ -73,6 +82,8 @@ logger = logging.getLogger("ai_agent.server")
 def _is_origin_allowed(origin: str | None) -> bool:
     if origin is None:
         return ALLOW_MISSING_ORIGIN
+    if APP_ENV != "prod" and DEV_TRUST_ALL_ORIGINS:
+        return True
     return origin in CORS_ALLOWED_ORIGINS
 
 
@@ -272,3 +283,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("server:app", host=SERVER_HOST, port=SERVER_PORT, reload=SERVER_RELOAD)
+
+
+

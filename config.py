@@ -50,9 +50,10 @@ RAG_FETCH_PAST     =    20   # exchanges
 AUTO_RUN_DANGEROUS_TOOLS = _env_bool("AUTO_RUN_DANGEROUS_TOOLS", False)
 
 # Server runtime security defaults.
-SERVER_HOST = os.getenv("SERVER_HOST", "127.0.0.1")
+SERVER_HOST = os.getenv("SERVER_HOST", "0.0.0.0" if APP_ENV != "prod" else "127.0.0.1")
 SERVER_PORT = int(os.getenv("SERVER_PORT", "8000"))
 SERVER_RELOAD = _env_bool("SERVER_RELOAD", APP_ENV != "prod")
+DEV_TRUST_ALL_ORIGINS = _env_bool("DEV_TRUST_ALL_ORIGINS", APP_ENV != "prod")
 
 # Restrict CORS to explicit origins (comma separated).
 CORS_ALLOWED_ORIGINS = _env_csv(
@@ -205,4 +206,8 @@ autonomous step budget on a dead end.
 - Map ambiguous terms to the most logical concept based on the current topic
 - Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] Ã¢â‚¬â€ correct me if wrong)_"
 """.format(name=AI_NAME)
+
+
+
+
 
