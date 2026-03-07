@@ -3,14 +3,34 @@ import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
 
-const BASE_RECONNECT_MS = 400
-const MAX_RECONNECT_MS = 5_000
-const MAX_RECONNECT_ATTEMPTS = 12
+const BASE_RECONNECT_MS = 180
+const MAX_RECONNECT_MS = 1_500
+const MAX_RECONNECT_ATTEMPTS = 20
+const FAST_RETRY_COUNT = 5
+const FAST_RETRY_MS = 120
 
 function jitteredDelay(attempt: number): number {
   const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
-  const jitter = Math.floor(Math.random() * 180)
+  const jitter = Math.floor(Math.random() * 60)
   return exp + jitter
+}
+
+function connectTimeoutForAttempt(attempt: number): number {
+  if (attempt <= 3) return 1_200
+  return 2_000
+}
+
+function buildWsCandidates(primaryUrl: string): string[] {
+  const candidates = new Set<string>([primaryUrl])
+
+  if (typeof window !== 'undefined') {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const { hostname, host } = window.location
+    candidates.add(`${protocol}//${hostname}:8000/ws`)
+    candidates.add(`${protocol}//${host}/ws`)
+  }
+
+  return [...candidates]
 }
 
 export function useAgent() {
@@ -30,7 +50,7 @@ export function useAgent() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const wsUrl = useMemo(() => resolveWsUrl(), [])
-
+  const wsCandidates = useMemo(() => buildWsCandidates(wsUrl), [wsUrl])
 
   useEffect(() => {
     manualCloseRef.current = false
@@ -44,19 +64,29 @@ export function useAgent() {
 
     function scheduleReconnect(connect: () => void) {
       if (manualCloseRef.current) return
+
       if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
         setWsStatus('disconnected')
         return
       }
+
       reconnectAttemptsRef.current += 1
-      const delay = jitteredDelay(reconnectAttemptsRef.current)
+      const attempt = reconnectAttemptsRef.current
+      const delay = attempt <= FAST_RETRY_COUNT
+        ? FAST_RETRY_MS
+        : jitteredDelay(attempt - FAST_RETRY_COUNT)
+
       reconnectTimerRef.current = setTimeout(connect, delay)
     }
 
     function connect() {
       if (manualCloseRef.current) return
 
-      const ws = new WebSocket(wsUrl)
+      const attempt = reconnectAttemptsRef.current
+      const candidateIndex = attempt % wsCandidates.length
+      const targetUrl = wsCandidates[candidateIndex] ?? wsCandidates[0] ?? wsUrl
+
+      const ws = new WebSocket(targetUrl)
       wsRef.current = ws
       setWsStatus('connecting')
 
@@ -64,7 +94,7 @@ export function useAgent() {
         if (ws.readyState === WebSocket.CONNECTING) {
           try { ws.close() } catch {}
         }
-      }, 2200)
+      }, connectTimeoutForAttempt(attempt + 1))
 
       ws.onopen = () => {
         clearTimeout(openTimeout)
@@ -183,7 +213,7 @@ export function useAgent() {
       wsRef.current = null
       ws?.close()
     }
-  }, [wsUrl])
+  }, [wsCandidates, wsUrl])
 
   const handleSend = useCallback(() => {
     const text = input.trim()
@@ -242,4 +272,3 @@ export function useAgent() {
     messagesContainerRef,
   }
 }
-
