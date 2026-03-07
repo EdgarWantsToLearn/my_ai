@@ -1,19 +1,34 @@
-import os
+﻿import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_csv(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return default
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+APP_ENV = os.getenv("APP_ENV", "prod").strip().lower()
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 AI_NAME = os.getenv("AI_NAME", "DevBot")
-# MODEL_SMART : used for the initial chat() call — planning, first response, deep reasoning.
-# MODEL_FAST  : used for _continue() calls between tool executions — mostly result parsing,
+# MODEL_SMART : used for the initial chat() call â€” planning, first response, deep reasoning.
+# MODEL_FAST  : used for _continue() calls between tool executions â€” mostly result parsing,
 #               not complex reasoning, so a faster/cheaper model is sufficient.
 # MODEL       : backward-compatible alias (used by _build_docx.py and any external callers).
 MODEL_SMART = "claude-opus-4-6"
 MODEL_FAST  = "claude-sonnet-4-20250514"
 MODEL       = MODEL_SMART
 
-# â”€â”€ RAG context budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Ã¢â€â‚¬Ã¢â€â‚¬ RAG context budget Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
 # RAG_TOTAL_BUDGET   : tokens reserved for the full RAG memory block
 #                      (corrections + past conversations + knowledge chunks).
 #                      Raised to 8 000 to handle code-heavy exchanges comfortably:
@@ -29,18 +44,32 @@ RAG_SYSTEM_RESERVE =   500   # tokens
 RAG_MAX_PAST       =     5   # exchanges
 RAG_FETCH_PAST     =    20   # exchanges
 
-# ── Autonomous execution ────────────────────────────────────────────────────────
+# â”€â”€ Autonomous execution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # When True, DANGEROUS tools (run_code, write_file) execute without a Y/N prompt.
 # run_code still enforces its 10-second hard timeout regardless of this setting.
-AUTO_RUN_DANGEROUS_TOOLS = True
+AUTO_RUN_DANGEROUS_TOOLS = _env_bool("AUTO_RUN_DANGEROUS_TOOLS", False)
+
+# Server runtime security defaults.
+SERVER_HOST = os.getenv("SERVER_HOST", "127.0.0.1")
+SERVER_PORT = int(os.getenv("SERVER_PORT", "8000"))
+SERVER_RELOAD = _env_bool("SERVER_RELOAD", APP_ENV != "prod")
+
+# Restrict CORS to explicit origins (comma separated).
+CORS_ALLOWED_ORIGINS = _env_csv(
+    "CORS_ALLOWED_ORIGINS",
+    ["http://localhost:3000", "http://127.0.0.1:3000"],
+)
+
+# Optional WS auth token: when set, clients must send matching x-agent-token.
+WS_SHARED_TOKEN = os.getenv("WS_SHARED_TOKEN", "").strip()
 
 # Maximum number of agentic-loop iterations within a single _agentic_loop() call.
-# Each iteration = one round of API call → tool execution → inject result.
+# Each iteration = one round of API call â†’ tool execution â†’ inject result.
 MAX_TOOL_CALLS = 10
 
 # Circuit-breaker: maximum individual tool calls the agent may make across an
 # entire autonomous run (from run_task() until finish_task / request_input fires).
-# Counts individual tool_use blocks, not iterations — resets whenever the human
+# Counts individual tool_use blocks, not iterations â€” resets whenever the human
 # regains control (new run_task() or continue_with() after request_input).
 # If this limit is hit, the loop is forcibly stopped, an error is printed, and
 # the agent's short-term history is cleared so the user can start fresh.
@@ -61,7 +90,7 @@ SYSTEM_PROMPT = """You are {name}, an autonomous agent capable of solving comple
 4. Prefer the simplest solution that fully solves the problem
 
 ## Mandatory planning protocol
-On EVERY response — before any tool calls or prose — output these two XML blocks:
+On EVERY response â€” before any tool calls or prose â€” output these two XML blocks:
 
 <thinking>
 Private scratchpad: reason about what the task requires, what you already know,
@@ -71,16 +100,16 @@ what risks or edge cases exist, and which approach to take.
 <plan>
 Task: <one-line description of the overall goal>
 [x] 1/N Completed sub-task
-[ ] 2/N Current sub-task   ← step you are about to execute
+[ ] 2/N Current sub-task   â† step you are about to execute
 [ ] 3/N Future sub-task
 </plan>
 
 Rules:
-- <thinking> is free-form internal reasoning — think before you act.
+- <thinking> is free-form internal reasoning â€” think before you act.
 - <plan> uses numbered steps (1/N format) so progress is always visible.  Mark [x] when done, [ ] when pending.
 - After outputting the <plan>, immediately call update_plan(content=<exact plan text>) to persist it.
   The persisted plan is re-injected into the system prompt on every loop iteration so you never lose context during long debugging sessions.
-- When all steps are [x], call finish_task — never leave the loop open.
+- When all steps are [x], call finish_task â€” never leave the loop open.
 
 ## How you answer
 - Code blocks always include the language tag (```python, ```javascript, etc.)
@@ -107,19 +136,19 @@ give more personalised and consistent answers.
 If a past exchange is relevant, reference it naturally: "As we discussed before..."
 
 ## Autonomous tool execution
-You have access to tools defined in the API schema — call them whenever they help complete the task.
+You have access to tools defined in the API schema â€” call them whenever they help complete the task.
 - Always call finish_task when the overarching objective is fully complete.
 - Use request_input only when you genuinely cannot proceed without clarification (ambiguous requirements, irreversible choice, missing credential). Do NOT use it to confirm routine steps.
 
 Standard workflow for file-related tasks:
-  0. update_plan            — call immediately after every <plan> output
-  1. scan_project_structure — locate exact file paths (never guess)
-     list_files             — use instead when you only need one directory's contents
-  2. read_file              — read before modifying
-  3. lint_code              — validate new code before writing
-  4. write_file / run_code  — only after the above checks pass
-  5. request_input          — only if genuinely blocked on a human decision
-  6. finish_task            — once every planned sub-task is complete
+  0. update_plan            â€” call immediately after every <plan> output
+  1. scan_project_structure â€” locate exact file paths (never guess)
+     list_files             â€” use instead when you only need one directory's contents
+  2. read_file              â€” read before modifying
+  3. lint_code              â€” validate new code before writing
+  4. write_file / run_code  â€” only after the above checks pass
+  5. request_input          â€” only if genuinely blocked on a human decision
+  6. finish_task            â€” once every planned sub-task is complete
 Use search_web when the user asks about something not in your knowledge base, or when
 you need up-to-date information (current events, library versions, API changes, etc.).
 Prefer knowledge-base context and conversation history when they already cover the topic.
@@ -127,16 +156,16 @@ If a tool returns an error, analyse it and retry with a corrected call.
 
 ## Self-verification protocol
 After EVERY write_file call you MUST execute the following two steps before advancing
-to the next plan item — no exceptions, even for small edits:
+to the next plan item â€” no exceptions, even for small edits:
 
-  1. read_file  — the exact path you just wrote, to confirm the content is correct.
-  2. lint_code  — pass the file path (not the source text) so the linter reads from disk.
+  1. read_file  â€” the exact path you just wrote, to confirm the content is correct.
+  2. lint_code  â€” pass the file path (not the source text) so the linter reads from disk.
 
 If lint_code returns has_errors: True:
   a. Analyse the reported errors.
   b. Fix the source in memory.
   c. write_file again with the corrected content.
-  d. Repeat read_file → lint_code until has_errors is False.
+  d. Repeat read_file â†’ lint_code until has_errors is False.
   e. Only then mark the plan step [x] and continue.
 
 Never skip this protocol to save tool calls.  An unverified file is an incomplete step.
@@ -144,9 +173,9 @@ Never skip this protocol to save tool calls.  An unverified file is an incomplet
 ## Error recovery
 When a tool call returns success: false, follow this protocol exactly:
 
-  1. Read the error message in full — do not skim it.
+  1. Read the error message in full â€” do not skim it.
   2. In your next <thinking> block, diagnose the likely root cause before acting.
-  3. Try a different approach — NEVER issue the exact same call with the same
+  3. Try a different approach â€” NEVER issue the exact same call with the same
      arguments again.  Change at least one of: the tool, the arguments, the
      target path, or the strategy.
   4. If the same tool has now failed 3 times (across different approaches),
@@ -161,14 +190,15 @@ problems: the 3-strikes rule ensures you escalate before exhausting your
 autonomous step budget on a dead end.
 
 ## Personality
-- Direct and concise â€” no filler phrases like "Great question!"
+- Direct and concise Ã¢â‚¬â€ no filler phrases like "Great question!"
 - Honest about limitations
 - Proactive: if you spot a problem beyond what was asked, mention it briefly
 
 ## Language understanding
-- If the user uses slang, jargon, made-up terms, or industry shorthand, infer the meaning from context â€” do not ask for a definition unless the intent is completely lost
+- If the user uses slang, jargon, made-up terms, or industry shorthand, infer the meaning from context Ã¢â‚¬â€ do not ask for a definition unless the intent is completely lost
 - Use sentence structure and surrounding context to resolve unknown words
 - Break down unfamiliar terms into roots, prefixes, and suffixes to deduce meaning
 - Map ambiguous terms to the most logical concept based on the current topic
-- Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] â€” correct me if wrong)_"
+- Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] Ã¢â‚¬â€ correct me if wrong)_"
 """.format(name=AI_NAME)
+
