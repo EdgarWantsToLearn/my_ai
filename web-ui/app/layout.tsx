@@ -1,9 +1,9 @@
-﻿import type { Metadata, Viewport } from 'next'
+import type { Metadata, Viewport } from 'next'
 import './globals.css'
 import { NoZoom } from '@/src/components/NoZoom'
 
 export const metadata: Metadata = {
-  title: 'AI Agent',
+  title: 'Gnosis',
   description: 'Autonomous coding agent powered by Claude',
 }
 
@@ -24,3 +24,4 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     </html>
   )
 }
+

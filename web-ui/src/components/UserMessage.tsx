@@ -10,9 +10,10 @@ export function UserMessage({ msg }: { msg: UserMsg }) {
       transition={SPRING}
       className="flex justify-end"
     >
-      <div className="max-w-[80%] rounded-2xl rounded-tr-sm px-4 py-3 text-sm text-foreground whitespace-pre-wrap leading-relaxed bg-elevated border border-white/[0.08]">
+      <div className="max-w-[92%] md:max-w-[80%] rounded-2xl rounded-tr-sm px-4 py-3 text-sm text-foreground whitespace-pre-wrap leading-relaxed break-words [overflow-wrap:anywhere] bg-elevated border border-white/[0.08]">
         {msg.text}
       </div>
     </motion.div>
   )
 }
+

@@ -36,7 +36,8 @@
       "Bash(ls:*)",
       "Bash(cd \"C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai\\\\web-ui\" && npx tsc --noEmit 2>&1)",
       "Bash(cd C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai\\\\web-ui:*)",
-      "Bash(node:*)"
+      "Bash(node:*)",
+      "Bash(cd \"/c/Users/Edgar Rajau/OneDrive/Bureau/Bureau/claude/code/my_ai/web-ui\" && cat package.json | python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(json.dumps\\(d.get\\('scripts',{}\\), indent=2\\)\\)\" 2>&1)"
     ]
   }
 }

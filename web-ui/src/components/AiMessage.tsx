@@ -32,7 +32,7 @@ export function AiMessage({ msg }: { msg: AiMsg }) {
       initial={{ opacity: 0, y: 14 }}
       animate={{ opacity: 1, y: 0 }}
       transition={SPRING}
-      className="flex gap-3 max-w-[88%]"
+      className="flex gap-3 w-full max-w-full md:max-w-[88%] min-w-0"
     >
       {/* Avatar — small starburst, no background */}
       <div className="flex-shrink-0 w-8 h-8 flex items-center justify-center mt-0.5">
@@ -40,7 +40,7 @@ export function AiMessage({ msg }: { msg: AiMsg }) {
       </div>
 
       {/* Content sits directly on the page background */}
-      <div className="flex-1 pt-1">
+      <div className="flex-1 min-w-0 pt-1 break-words [overflow-wrap:anywhere]">
         {plan && <PlanCard planText={plan} />}
 
         {displayText
@@ -55,3 +55,4 @@ export function AiMessage({ msg }: { msg: AiMsg }) {
     </motion.div>
   )
 }
+

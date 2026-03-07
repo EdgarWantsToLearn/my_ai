@@ -335,7 +335,7 @@ class TestCircuitBreaker(AgentTestBase):
 
     async def test_circuit_breaker_fires_after_limit(self):
         # Use a tiny limit so the test doesn't need many iterations.
-        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+        with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             # Every API call returns a tool_use block — the loop never escapes.
             self.mock_api.return_value = _tool_response(
                 "tu_loop", "run_code", {"code": "print('hello')"}
@@ -350,7 +350,7 @@ class TestCircuitBreaker(AgentTestBase):
         self.assertEqual(outcome.reason, "circuit_breaker")
 
     async def test_autonomous_steps_counter_exceeds_limit(self):
-        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+        with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
                 "tu_loop", "run_code", {"code": "x = 1"}
             )
@@ -365,7 +365,7 @@ class TestCircuitBreaker(AgentTestBase):
         A response with N tool_use blocks consumes N steps at once.
         A two-block response must saturate a limit of 1 on the first iteration.
         """
-        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 1):
+        with patch("agent.core._MAX_AUTONOMOUS_STEPS", 1):
             self.mock_api.return_value = _multi_tool_response([
                 ("tu_a", "read_file", {"path": "a.py"}),
                 ("tu_b", "read_file", {"path": "b.py"}),
@@ -379,7 +379,7 @@ class TestCircuitBreaker(AgentTestBase):
         self.assertEqual(self.agent._autonomous_steps, 2)
 
     async def test_circuit_breaker_resets_on_new_run_task(self):
-        with patch("agent.core.MAX_AUTONOMOUS_STEPS", 2):
+        with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
                 "tu_loop", "run_code", {"code": "x = 1"}
             )

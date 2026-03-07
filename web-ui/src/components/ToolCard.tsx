@@ -16,7 +16,7 @@ export function ToolCard({ msg }: { msg: ToolMsg }) {
       initial={{ opacity: 0, x: -8 }}
       animate={{ opacity: 1, x: 0 }}
       transition={SPRING}
-      className="flex items-center gap-2 ml-11 py-1 px-2.5 rounded-lg text-xs max-w-[68%] text-hint border border-white/[0.06] bg-white/[0.03]"
+      className="flex items-center gap-2 ml-11 py-1 px-2.5 rounded-lg text-xs max-w-[92%] md:max-w-[68%] text-hint border border-white/[0.06] bg-white/[0.03] min-w-0"
     >
       {/* Icon */}
       <div className="flex-shrink-0">
@@ -35,3 +35,4 @@ export function ToolCard({ msg }: { msg: ToolMsg }) {
     </motion.div>
   )
 }
+
