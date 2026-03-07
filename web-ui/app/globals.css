@@ -1,39 +1,159 @@
 @import "tailwindcss";
 
+/* ─────────────────────────────────────────────────────────────────────────────
+   Tailwind v4 theme bridge.
+   Every --color-* entry here becomes a Tailwind color utility:
+     bg-background, text-foreground, bg-elevated, text-hint, bg-primary, etc.
+   ───────────────────────────────────────────────────────────────────────────── */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  /* Surfaces */
+  --color-base:       var(--bg-base);
+  --color-background: var(--bg-surface);
+  --color-surface:    var(--bg-surface);
+  --color-sidebar:    var(--bg-sidebar);
+  --color-elevated:   var(--bg-elevated);
+  --color-overlay:    var(--bg-overlay);
+
+  /* Text */
+  --color-foreground: var(--text-primary);
+  --color-muted:      var(--text-secondary);
+  --color-hint:       var(--text-hint);
+
+  /* Accent */
+  --color-primary:    var(--accent);
+
+  /* Borders (use as border-border/opacity in components) */
+  --color-border:     var(--border-default);
+
+  /* Fonts */
+  --font-sans:  var(--font-geist-sans);
+  --font-mono:  var(--font-geist-mono);
+  --font-serif: var(--font-newsreader);  /* headings, pull-quotes, display text */
 }
 
-/* ── Core theme (always dark) ──────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────────────────────────
+   Core design tokens — Claude dark mode palette.
+   Edit values here; everything else updates automatically.
+   ───────────────────────────────────────────────────────────────────────────── */
 :root {
-  --background: #08080f;
-  --foreground: #e2e8f0;
-  --surface:    rgba(255,255,255,0.035);
-  --border:     rgba(255,255,255,0.08);
-  --primary:    #6366f1;
-  --muted:      #475569;
+  /* ── Surfaces ────────────────────────────────────────────────────────────── */
+  --bg-base:     #1a1917;   /* true page base; darkest layer                  */
+  --bg-sidebar:  #1e1d1b;   /* sidebar panel — between base and surface        */
+  --bg-surface:  #242220;   /* header, input bar, cards                        */
+  --bg-elevated: #2d2b29;   /* input fields, bubbles, elevated cards           */
+  --bg-overlay:  #353330;   /* context menus, tooltips                        */
+
+  /* ── Text ────────────────────────────────────────────────────────────────── */
+  --text-primary:   #ede9e3;   /* body copy; warm off-white                   */
+  --text-secondary: #a09d99;   /* subtitles, labels, metadata                 */
+  --text-hint:      #6b6965;   /* placeholders, timestamps, disabled           */
+
+  /* ── Borders ─────────────────────────────────────────────────────────────── */
+  --border-subtle:  rgba(255, 255, 255, 0.05);   /* hairlines                 */
+  --border-default: rgba(255, 255, 255, 0.09);   /* standard dividers         */
+  --border-strong:  rgba(255, 255, 255, 0.15);   /* focus rings, emphasis     */
+
+  /* ── Accent — Claude rust / terracotta ───────────────────────────────────── */
+  --accent:       #da7b60;
+  --accent-hover: #c96f55;
+
+  /* ── Semantic aliases consumed by Tailwind @theme + html/body ────────────── */
+  --background: var(--bg-surface);
+  --foreground: var(--text-primary);
+  --primary:    var(--accent);
+  --muted:      var(--text-secondary);
+
+  /* ── Gradient tokens ─────────────────────────────────────────────────────── */
+  /* AI avatar, send button, logo badge */
+  --gradient-primary: linear-gradient(135deg, #c96044, #da7b60);
+  /* User message bubble — warm, subtle, no garish blue */
+  --gradient-user:    linear-gradient(160deg, #2f2d2b, #333130);
+  /* Ambient page overlay — whisper of warmth, no glow */
+  --gradient-ambient:
+    radial-gradient(ellipse 60% 50% at 20% 10%, rgba(218, 123, 96, 0.035) 0%, transparent 65%),
+    radial-gradient(ellipse 50% 40% at 80% 90%, rgba(218, 123, 96, 0.020) 0%, transparent 65%);
+
+  /* ── Shadow tokens ───────────────────────────────────────────────────────── */
+  /* Flat, warm-black shadows — Claude avoids colored glows */
+  --shadow-primary-sm: 0 2px  8px rgba(0, 0, 0, 0.50);
+  --shadow-primary:    0 4px 16px rgba(0, 0, 0, 0.50);
+  --shadow-primary-lg: 0 8px 32px rgba(0, 0, 0, 0.50);
+  --shadow-bubble:     0 1px  4px rgba(0, 0, 0, 0.30);
+  --shadow-user:       0 1px  4px rgba(0, 0, 0, 0.25);
+  /* Send button: faint accent glow so it reads as the one interactive element */
+  --shadow-send:       0 2px 12px rgba(218, 123, 96, 0.40);
+
+  /* ── Code block surface ──────────────────────────────────────────────────── */
+  --code-bg:     #1a1917;   /* same as --bg-base for depth contrast           */
+  --code-border: rgba(255, 255, 255, 0.07);
+
+  /* ── Semantic state colors ───────────────────────────────────────────────── */
+  --color-error:         #ef4444;   /* red-500                               */
+  --color-tool-fallback: #7a7572;   /* warm neutral for unknown tool icons   */
 }
 
+/* ─────────────────────────────────────────────────────────────────────────────
+   Base styles
+   ───────────────────────────────────────────────────────────────────────────── */
 html, body {
   height: 100%;
   overflow: hidden;
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--bg-base);        /* outermost layer is the darkest        */
+  color: var(--text-primary);
   font-family: var(--font-sans), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-/* ── Slim custom scrollbar ──────────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────────────────────────
+   Custom utilities
+   ───────────────────────────────────────────────────────────────────────────── */
+
+@utility bg-gradient-primary {
+  background: var(--gradient-primary);
+}
+
+@utility bg-gradient-user {
+  background: var(--gradient-user);
+}
+
+@utility bg-gradient-ambient {
+  background: var(--gradient-ambient);
+}
+
+/*
+ * Tool card tinted surfaces.
+ * ToolCard sets `--tool-accent` on its root element; these utilities reference
+ * it via color-mix() so no per-color inline styles are needed in the component.
+ */
+@utility tool-card-bg {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--tool-accent, var(--color-tool-fallback))  8%, transparent),
+    rgba(0, 0, 0, 0.20)
+  );
+  border: 1px solid color-mix(in srgb, var(--tool-accent, var(--color-tool-fallback)) 16%, transparent);
+}
+
+@utility tool-icon-bg {
+  background: color-mix(in srgb, var(--tool-accent, var(--color-tool-fallback)) 14%, transparent);
+}
+
+@utility tool-badge-bg {
+  background: color-mix(in srgb, var(--tool-accent, var(--color-tool-fallback)) 10%, transparent);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   Scrollbar — warm, minimal, matches Claude
+   ───────────────────────────────────────────────────────────────────────────── */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(99,102,241,0.25) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
 }
 ::-webkit-scrollbar       { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
-  background: rgba(99,102,241,0.3);
+  background: rgba(255, 255, 255, 0.13);
   border-radius: 2px;
 }
-::-webkit-scrollbar-thumb:hover { background: rgba(99,102,241,0.5); }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }

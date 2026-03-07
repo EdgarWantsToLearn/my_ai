@@ -1,0 +1,57 @@
+import { motion } from 'framer-motion'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { SPRING } from '@/src/lib/constants'
+import { getDisplayText, extractPlan } from '@/src/lib/utils'
+import { TypingDots } from './TypingDots'
+import { PlanCard } from './PlanCard'
+import { MD } from './CodeBlock'
+import type { AiMsg } from '@/src/types'
+
+// Small 4-pointed starburst to match the page header mark
+function AvatarMark() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 36 36" fill="none" aria-hidden>
+      <path
+        d="M18 0 C12 8,8 12,0 18 C8 24,12 28,18 36 C24 28,28 24,36 18 C28 12,24 8,18 0 Z"
+        fill="var(--accent)"
+      />
+    </svg>
+  )
+}
+
+export function AiMessage({ msg }: { msg: AiMsg }) {
+  const plan = msg.streaming ? null : extractPlan(msg.text)
+  const displayText = getDisplayText(msg.text, msg.streaming)
+  const isEmpty = !displayText && !plan
+
+  if (isEmpty && !msg.streaming) return null
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 14 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={SPRING}
+      className="flex gap-3 max-w-[88%]"
+    >
+      {/* Avatar — small starburst, no background */}
+      <div className="flex-shrink-0 w-8 h-8 flex items-center justify-center mt-0.5">
+        <AvatarMark />
+      </div>
+
+      {/* Content sits directly on the page background */}
+      <div className="flex-1 pt-1">
+        {plan && <PlanCard planText={plan} />}
+
+        {displayText
+          ? <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD}>{displayText}</ReactMarkdown>
+          : msg.streaming
+            ? <span className="text-hint italic text-sm">Thinking…</span>
+            : null
+        }
+
+        {msg.streaming && <TypingDots />}
+      </div>
+    </motion.div>
+  )
+}

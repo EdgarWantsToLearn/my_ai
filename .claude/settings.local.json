@@ -32,7 +32,11 @@
       "Bash(pip install:*)",
       "Bash(tail:*)",
       "Bash(cd \"C:/Users/Edgar Rajau/OneDrive/Bureau/Bureau/claude/code/my_ai/web-ui\" && npx tsc --noEmit 2>&1)",
-      "Bash(echo EXIT:$?:*)"
+      "Bash(echo EXIT:$?:*)",
+      "Bash(ls:*)",
+      "Bash(cd \"C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai\\\\web-ui\" && npx tsc --noEmit 2>&1)",
+      "Bash(cd C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai\\\\web-ui:*)",
+      "Bash(node:*)"
     ]
   }
 }
