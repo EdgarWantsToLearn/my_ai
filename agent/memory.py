@@ -6,13 +6,18 @@ Three collections:
   - corrections   : user-validated fixes (highest priority, searched first)
 """
 
-import chromadb
 import hashlib
 import json
 import os
-from chromadb.utils import embedding_functions
 from datetime import datetime
 import uuid
+
+try:
+    import chromadb
+    from chromadb.utils import embedding_functions
+except ImportError:  # pragma: no cover - exercised in CI environments without chromadb
+    chromadb = None
+    embedding_functions = None
 
 # Word limits used when condensing a dropped exchange into a summary.
 _SUMMARY_Q_WORDS = 40
@@ -26,6 +31,11 @@ _NEAR_DUPLICATE_THRESHOLD = 0.10
 
 class Memory:
     def __init__(self, persist_dir: str = "data/chroma_db"):
+        if chromadb is None or embedding_functions is None:
+            raise RuntimeError(
+                "chromadb is required to use Memory. Install project dependencies before running the agent."
+            )
+
         self.client = chromadb.PersistentClient(path=persist_dir)
         self.ef = embedding_functions.DefaultEmbeddingFunction()
 
