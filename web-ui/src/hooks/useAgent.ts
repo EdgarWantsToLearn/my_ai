@@ -64,7 +64,7 @@ export function useAgent() {
         if (ws.readyState === WebSocket.CONNECTING) {
           try { ws.close() } catch {}
         }
-      }, 3000)
+      }, 1200)
 
       ws.onopen = () => {
         clearTimeout(openTimeout)
@@ -232,6 +232,7 @@ export function useAgent() {
     messagesContainerRef,
   }
 }
+
 
 
 

@@ -46,6 +46,7 @@ import asyncio
 import json
 import logging
 import time
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -79,12 +80,28 @@ _STOP = object()
 logger = logging.getLogger("ai_agent.server")
 
 
-def _is_origin_allowed(origin: str | None) -> bool:
+def _origin_hostname(origin: str | None) -> str:
+    if not origin:
+        return ""
+    try:
+        return (urlparse(origin).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _is_origin_allowed(origin: str | None, request_host: str | None) -> bool:
     if origin is None:
         return ALLOW_MISSING_ORIGIN
     if APP_ENV != "prod" and DEV_TRUST_ALL_ORIGINS:
         return True
-    return origin in CORS_ALLOWED_ORIGINS
+    if origin in CORS_ALLOWED_ORIGINS:
+        return True
+
+    # Allow same host across ports (e.g. http://192.168.x.x:3000 -> ws://192.168.x.x:8000)
+    origin_host = _origin_hostname(origin)
+    req_host = (request_host or "").split(":", 1)[0].lower()
+    return bool(origin_host and req_host and origin_host == req_host)
+
 
 
 # â”€â”€ Health check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -104,7 +121,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     "needs_input" event.
     """
     origin = websocket.headers.get("origin")
-    if not _is_origin_allowed(origin):
+    request_host = websocket.headers.get("host")
+    if not _is_origin_allowed(origin, request_host):
         logger.warning("ws_rejected origin=%s", origin)
         await websocket.close(code=1008, reason="Origin not allowed")
         return
