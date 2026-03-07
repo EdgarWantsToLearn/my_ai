@@ -1,5 +1,6 @@
 ﻿'use client'
 
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import { SquarePen, Trash2 } from 'lucide-react'
 import type { ConversationRecord } from '@/src/types'
@@ -8,19 +9,15 @@ const EASE: [number, number, number, number] = [0.4, 0, 0.2, 1]
 const DURATION = 0.24
 
 const mobileVariants = {
-  open:   { x: 0 },
+  open: { x: 0 },
   closed: { x: '-100%' },
-}
-const desktopVariants = {
-  open:   { width: 260 },
-  closed: { width: 0 },
 }
 
 const MOCK_CONVERSATIONS: ConversationRecord[] = [
-  { id: 'mock-1', title: 'React Setup Details',          ts: 0, messages: [] },
-  { id: 'mock-2', title: 'Python bug fix in parser',     ts: 0, messages: [] },
-  { id: 'mock-3', title: 'Docker Compose config',        ts: 0, messages: [] },
-  { id: 'mock-4', title: 'Tailwind v4 migration notes',  ts: 0, messages: [] },
+  { id: 'mock-1', title: 'React Setup Details', ts: 0, messages: [] },
+  { id: 'mock-2', title: 'Python bug fix in parser', ts: 0, messages: [] },
+  { id: 'mock-3', title: 'Docker Compose config', ts: 0, messages: [] },
+  { id: 'mock-4', title: 'Tailwind v4 migration notes', ts: 0, messages: [] },
   { id: 'mock-5', title: 'Fix WebSocket reconnect loop', ts: 0, messages: [] },
 ]
 
@@ -110,10 +107,12 @@ function SidebarContent({
               )}
 
               <div className="flex-1 min-w-0 pl-1">
-                <p className={`
+                <p
+                  className={`
                   text-xs truncate leading-snug transition-colors duration-150
                   ${isActive ? 'text-foreground' : 'text-muted group-hover:text-foreground'}
-                `}>
+                `}
+                >
                   {conv.title}
                 </p>
                 <p className="text-[10px] mt-0.5" style={{ color: 'rgba(255,255,255,0.25)' }}>
@@ -122,7 +121,10 @@ function SidebarContent({
               </div>
 
               <button
-                onClick={(e) => { e.stopPropagation(); onDelete(conv.id) }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onDelete(conv.id)
+                }}
                 title="Delete"
                 className="flex-shrink-0 mt-0.5
                            opacity-0 group-hover:opacity-100
@@ -135,7 +137,6 @@ function SidebarContent({
           )
         })}
       </div>
-
     </div>
   )
 }
@@ -149,7 +150,14 @@ export function Sidebar({
   onDelete,
   onNew,
 }: SidebarProps) {
-  const displayList = conversations.length > 0 ? conversations : MOCK_CONVERSATIONS
+  const [mounted, setMounted] = useState(false)
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setMounted(true)
+  }, [])
+
+  const displayList = mounted && conversations.length > 0 ? conversations : MOCK_CONVERSATIONS
   const contentProps = { onNew, displayList, activeId, onSelect, onDelete }
 
   if (isMobile) {
@@ -169,10 +177,11 @@ export function Sidebar({
 
   return (
     <motion.aside
-      variants={desktopVariants}
+      initial={false}
+      variants={mobileVariants}
       animate={isOpen ? 'open' : 'closed'}
       transition={{ ease: EASE, duration: DURATION }}
-      className="flex-shrink-0 overflow-hidden h-full bg-sidebar"
+      className="fixed top-[52px] bottom-0 left-0 z-30 w-[260px] bg-sidebar"
       style={{ borderRight: '1px solid rgba(255,255,255,0.08)' }}
     >
       <motion.div
@@ -184,3 +193,4 @@ export function Sidebar({
     </motion.aside>
   )
 }
+
