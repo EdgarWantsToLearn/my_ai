@@ -7,7 +7,7 @@ echo.
 
 REM Start the uvicorn backend in a new terminal window
 echo [1/2] Starting backend (uvicorn server:app)...
-start "AI Backend" cmd /k "title AI Backend && uvicorn server:app --host 127.0.0.1 --port 8000 --reload"
+start "AI Backend" cmd /k "title AI Backend && uvicorn server:app --host 0.0.0.0 --port 8000 --reload"
 
 REM Brief pause so the backend gets a head start
 timeout /t 2 /nobreak >nul
