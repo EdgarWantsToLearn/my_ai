@@ -12,7 +12,7 @@ def test_security_unknown_tool_rejected():
 
 def test_security_path_sandbox_rejects_outside_project():
     manager = SecurityManager()
-    result = manager.call("read_file", path="C:/Windows/win.ini")
+    result = manager.call("read_file", path="/etc/passwd")
     assert result["success"] is False
     assert "outside the project directory" in result["error"]
 
@@ -34,3 +34,4 @@ def test_security_dangerous_tool_executes_in_auto_mode():
         result = manager.call("danger_stub")
         assert result["success"] is True
         assert result["output"] == "ok"
+
