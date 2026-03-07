@@ -1,8 +1,7 @@
-import { memo } from 'react'
+﻿import { memo } from 'react'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 
 export const CodeBlock = memo(function CodeBlock({
   className,
@@ -41,7 +40,7 @@ export const CodeBlock = memo(function CodeBlock({
   )
 })
 
-// ── Shared Markdown component map ───────────────────────────────────────────
+// â”€â”€ Shared Markdown component map â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 type MdProps = { children?: React.ReactNode }
 type AProps = MdProps & { href?: string }
@@ -82,3 +81,4 @@ export const MD: Parameters<typeof ReactMarkdown>[0]['components'] = {
     </td>
   ),
 }
+

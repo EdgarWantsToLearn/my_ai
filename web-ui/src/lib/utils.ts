@@ -1,5 +1,9 @@
-let _counter = 0
-export const uid = () => String(++_counter)
+﻿export const uid = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
 
 /**
  * Strip <thinking> and <plan> blocks for the main display area.

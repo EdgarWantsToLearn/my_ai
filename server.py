@@ -44,11 +44,14 @@ Messages are exchanged as JSON.
 
 import asyncio
 import json
+import logging
+import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from agent.core import CodingAgent
+from config import CORS_ALLOWED_ORIGINS, SERVER_HOST, SERVER_PORT, SERVER_RELOAD, WS_SHARED_TOKEN
 
 # ── App setup ──────────────────────────────────────────────────────────────────
 
@@ -56,7 +59,7 @@ app = FastAPI(title="AI Agent WebSocket API", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],   # tighten for production
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -64,6 +67,14 @@ app.add_middleware(
 # Sentinel value used to signal the queue drainer to stop.
 # Never serialised; only compared by identity.
 _STOP = object()
+
+logger = logging.getLogger("ai_agent.server")
+
+
+def _is_origin_allowed(origin: str | None) -> bool:
+    if origin is None:
+        return True
+    return origin in CORS_ALLOWED_ORIGINS
 
 
 # ── Health check ───────────────────────────────────────────────────────────────
@@ -82,13 +93,28 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     conversations; the client sends new messages after each "done" or
     "needs_input" event.
     """
+    origin = websocket.headers.get("origin")
+    if not _is_origin_allowed(origin):
+        logger.warning("ws_rejected origin=%s", origin)
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
+
+    expected_token = WS_SHARED_TOKEN
+    supplied_token = websocket.headers.get("x-agent-token", "")
+    if expected_token and supplied_token != expected_token:
+        logger.warning("ws_rejected invalid_token origin=%s", origin)
+        await websocket.close(code=1008, reason="Invalid authentication token")
+        return
+
     await websocket.accept()
+    logger.info("ws_connected origin=%s", origin)
     agent = CodingAgent()
     needs_input: bool = False   # True while agent is paused via request_input
 
     try:
         while True:
             raw = await websocket.receive_text()
+            message_started = time.perf_counter()
 
             # ── Parse incoming frame ───────────────────────────────────────────
             try:
@@ -100,6 +126,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             command = frame.get("command")
 
             if command == "reset":
+                logger.info("ws_command_reset")
                 agent.reset()
                 needs_input = False
                 await websocket.send_text(
@@ -108,6 +135,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 continue
 
             if command == "stats":
+                logger.info("ws_command_stats")
                 stats = await agent.memory_stats()
                 await websocket.send_text(json.dumps({"type": "stats", "data": stats}))
                 continue
@@ -141,6 +169,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 ):
                     if key in result:
                         msg[key] = result[key]
+                logger.info("ws_tool_result name=%s success=%s", name, msg["success"])
                 queue.put_nowait(msg)
 
             # ── Agent coroutine ────────────────────────────────────────────────
@@ -219,10 +248,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # tool results are forwarded to the client in real-time at every
             # cooperative yield point inside the agent coroutines.
             await asyncio.gather(run_agent(), drain())
+            logger.info(
+                "ws_message_done elapsed_ms=%.1f needs_input=%s",
+                (time.perf_counter() - message_started) * 1000.0,
+                needs_input,
+            )
 
     except WebSocketDisconnect:
-        # Client closed the connection — nothing to do.
-        pass
+        # Client closed the connection - nothing to do.
+        logger.info("ws_disconnected")
 
     except Exception as exc:
         # Unexpected server-side error: inform the client before the socket closes.
@@ -238,4 +272,4 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("server:app", host=SERVER_HOST, port=SERVER_PORT, reload=SERVER_RELOAD)

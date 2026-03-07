@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+﻿import { useState, useCallback } from 'react'
 import type { Msg, ConversationRecord } from '@/src/types'
 
 const newId = () => crypto.randomUUID()
@@ -18,12 +18,10 @@ function persist(convs: ConversationRecord[]) {
 }
 
 export function useConversations() {
-  const [conversations, setConversations] = useState<ConversationRecord[]>([])
-
-  // Load from localStorage only on the client (avoids SSR mismatch)
-  useEffect(() => {
-    setConversations(load())
-  }, [])
+  const [conversations, setConversations] = useState<ConversationRecord[]>(() => {
+    if (typeof window === 'undefined') return []
+    return load()
+  })
 
   const saveConversation = useCallback((messages: Msg[], existingId?: string | null) => {
     const firstUser = messages.find((m) => m.kind === 'user')
