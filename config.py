@@ -23,7 +23,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
 OLLAMA_MODEL_SMART = os.getenv("OLLAMA_MODEL_SMART", "llama3.1").strip()
 OLLAMA_MODEL_FAST = os.getenv("OLLAMA_MODEL_FAST", OLLAMA_MODEL_SMART).strip()
-AI_NAME = os.getenv("AI_NAME", "DevBot")
+AI_NAME = os.getenv("AI_NAME", "Gnosis")
 # MODEL_SMART : used for the initial chat() call — planning, first response, deep reasoning.
 # MODEL_FAST  : used for _continue() calls between tool executions — mostly result parsing,
 #               not complex reasoning, so a faster/cheaper model is sufficient.
@@ -31,6 +31,8 @@ AI_NAME = os.getenv("AI_NAME", "DevBot")
 MODEL_SMART = os.getenv("MODEL_SMART", OLLAMA_MODEL_SMART if AI_PROVIDER == "ollama" else "claude-opus-4-6")
 MODEL_FAST  = os.getenv("MODEL_FAST", OLLAMA_MODEL_FAST if AI_PROVIDER == "ollama" else "claude-sonnet-4-20250514")
 MODEL       = MODEL_SMART
+RESPONSE_PROFILE = os.getenv("RESPONSE_PROFILE", "balanced").strip().lower()
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "20m").strip()
 
 # â”€â”€ RAG context budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # RAG_TOTAL_BUDGET   : tokens reserved for the full RAG memory block
@@ -47,6 +49,12 @@ RAG_TOTAL_BUDGET   = 8_000   # tokens  (was 4_000)
 RAG_SYSTEM_RESERVE =   500   # tokens
 RAG_MAX_PAST       =     5   # exchanges
 RAG_FETCH_PAST     =    20   # exchanges
+RAG_TOTAL_BUDGET_FAST = int(os.getenv("RAG_TOTAL_BUDGET_FAST", "4000"))
+RAG_MAX_PAST_FAST = int(os.getenv("RAG_MAX_PAST_FAST", "2"))
+RAG_FETCH_PAST_FAST = int(os.getenv("RAG_FETCH_PAST_FAST", "6"))
+SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN = int(
+    os.getenv("SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN", "1")
+)
 
 # ── Autonomous execution ────────────────────────────────────────────────────────
 # When True, DANGEROUS tools (run_code, write_file) execute without a Y/N prompt.
@@ -75,6 +83,7 @@ WS_SHARED_TOKEN = os.getenv("WS_SHARED_TOKEN", "").strip()
 # Maximum number of agentic-loop iterations within a single _agentic_loop() call.
 # Each iteration = one round of API call → tool execution → inject result.
 MAX_TOOL_CALLS = 10
+MAX_TOOL_CALLS_FAST = int(os.getenv("MAX_TOOL_CALLS_FAST", "4"))
 
 # Circuit-breaker: maximum individual tool calls the agent may make across an
 # entire autonomous run (from run_task() until finish_task / request_input fires).
@@ -83,6 +92,22 @@ MAX_TOOL_CALLS = 10
 # If this limit is hit, the loop is forcibly stopped, an error is printed, and
 # the agent's short-term history is cleared so the user can start fresh.
 MAX_AUTONOMOUS_STEPS = 15
+MAX_AUTONOMOUS_STEPS_FAST = int(os.getenv("MAX_AUTONOMOUS_STEPS_FAST", "6"))
+
+SYSTEM_PROMPT_FAST = """You are {name}, an autonomous coding assistant.
+
+Rules:
+- Be concise and prioritize fast, correct execution.
+- Use tools only when they are necessary to answer correctly.
+- Avoid long planning text unless the user explicitly asks for it.
+- Call finish_task when the objective is completed.
+- Use request_input only when blocked by missing critical information.
+
+Code quality:
+- Keep changes minimal and safe.
+- Validate assumptions from files/tests instead of guessing.
+- Report clear root cause when fixing bugs.
+""".format(name=AI_NAME)
 
 SYSTEM_PROMPT = """You are {name}, an autonomous agent capable of solving complex goals. You are also an elite coding assistant, software architect, and technical mentor.
 
@@ -210,9 +235,4 @@ autonomous step budget on a dead end.
 - Map ambiguous terms to the most logical concept based on the current topic
 - Proceed with your best interpretation and add a brief footnote only if you are highly uncertain about a key term: "_(Interpreted [term] as [meaning] â€” correct me if wrong)_"
 """.format(name=AI_NAME)
-
-
-
-
-
 

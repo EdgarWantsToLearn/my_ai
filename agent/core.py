@@ -8,15 +8,24 @@ import httpx
 from config import (
     AI_NAME,
     MAX_AUTONOMOUS_STEPS,
+    MAX_AUTONOMOUS_STEPS_FAST,
     MAX_TOOL_CALLS,
+    MAX_TOOL_CALLS_FAST,
     MODEL_FAST,
     MODEL_SMART,
     OLLAMA_BASE_URL,
+    OLLAMA_KEEP_ALIVE,
     RAG_FETCH_PAST,
+    RAG_FETCH_PAST_FAST,
     RAG_MAX_PAST,
+    RAG_MAX_PAST_FAST,
     RAG_SYSTEM_RESERVE,
     RAG_TOTAL_BUDGET,
+    RAG_TOTAL_BUDGET_FAST,
+    RESPONSE_PROFILE,
+    SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_FAST,
 )
 from agent.memory import Memory
 from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security
@@ -25,10 +34,15 @@ from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, s
 _RETRY_DELAYS = (1, 2, 4)
 
 # Slot-based context budget (tokens) configured in config.py.
-_TOTAL_BUDGET = RAG_TOTAL_BUDGET
+_FAST_PROFILE = RESPONSE_PROFILE == "fast"
+_TOTAL_BUDGET = RAG_TOTAL_BUDGET_FAST if _FAST_PROFILE else RAG_TOTAL_BUDGET
 _SYSTEM_RESERVE = RAG_SYSTEM_RESERVE
-_MAX_PAST = RAG_MAX_PAST
-_FETCH_PAST = RAG_FETCH_PAST
+_MAX_PAST = RAG_MAX_PAST_FAST if _FAST_PROFILE else RAG_MAX_PAST
+_FETCH_PAST = RAG_FETCH_PAST_FAST if _FAST_PROFILE else RAG_FETCH_PAST
+_MAX_TOOL_CALLS = MAX_TOOL_CALLS_FAST if _FAST_PROFILE else MAX_TOOL_CALLS
+_MAX_AUTONOMOUS_STEPS = MAX_AUTONOMOUS_STEPS_FAST if _FAST_PROFILE else MAX_AUTONOMOUS_STEPS
+_SYSTEM_PROMPT_BASE = SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT
+_SUMMARY_CAP_PER_TURN = max(0, SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN)
 
 
 @dataclass
@@ -77,10 +91,12 @@ class CodingAgent:
     def __init__(self):
         if _FETCH_PAST <= _MAX_PAST:
             raise ValueError(
-                f"Config error in config.py: RAG_FETCH_PAST ({_FETCH_PAST}) must be strictly greater than "
+                f"Config error in config.py: selected RAG_FETCH_PAST ({_FETCH_PAST}) must be strictly greater than "
                 f"RAG_MAX_PAST ({_MAX_PAST})."
             )
 
+        if _FAST_PROFILE and MODEL_SMART == MODEL_FAST:
+            print("[perf] fast profile enabled but MODEL_SMART == MODEL_FAST; speed gains may be limited.", flush=True)
         self.client = OllamaClient(OLLAMA_BASE_URL)
         self.history = []
         self.name = AI_NAME
@@ -91,20 +107,28 @@ class CodingAgent:
         self._pending_tool_outputs: list[dict] = []
         self._autonomous_steps: int = 0
         self._on_text_chunk = None
+        self._last_timings_ms: dict[str, float] = {}
 
     async def chat(self, user_message: str) -> ModelResponse:
+        t0 = asyncio.get_running_loop().time()
+
+        t_retrieve0 = asyncio.get_running_loop().time()
         corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
             asyncio.to_thread(self.memory.search_corrections, user_message, n=2),
             asyncio.to_thread(self.memory.search_knowledge, user_message, n=3),
             asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST),
         )
+        retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
 
+        t_prune0 = asyncio.get_running_loop().time()
         corrections, knowledge_chunks, past_exchanges = await _prune_context(
             corrections,
             knowledge_chunks,
             past_exchanges,
             memory=self.memory,
+            summary_cap_per_turn=_SUMMARY_CAP_PER_TURN,
         )
+        prune_ms = (asyncio.get_running_loop().time() - t_prune0) * 1000.0
 
         memory_context = _build_memory_context(corrections, knowledge_chunks, past_exchanges)
         enriched_message = user_message
@@ -112,6 +136,8 @@ class CodingAgent:
             enriched_message = f"{memory_context}\n\n---\nUser question: {user_message}"
 
         self.history.append({"role": "user", "content": enriched_message})
+
+        t_model0 = asyncio.get_running_loop().time()
         response = await _call_with_retry(
             self.client,
             on_text_chunk=self._on_text_chunk,
@@ -120,6 +146,7 @@ class CodingAgent:
             messages=self.history,
             tools=TOOL_SCHEMAS,
         )
+        model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
 
         text_content = _extract_text(response)
         self._last_user_message = user_message
@@ -137,6 +164,12 @@ class CodingAgent:
                 )
 
         self.history.append({"role": "assistant", "content": response.content})
+        self._last_timings_ms = {
+            "retrieve": round(retrieve_ms, 1),
+            "prune": round(prune_ms, 1),
+            "model_first": round(model_ms, 1),
+            "total_first": round((asyncio.get_running_loop().time() - t0) * 1000.0, 1),
+        }
         return response
 
     async def learn_correction(self, correct_answer: str):
@@ -157,15 +190,17 @@ class CodingAgent:
 
     def reset(self):
         self.history = []
+        self._last_timings_ms = {}
         reset_plan()
 
     def _build_system_prompt(self) -> str:
         plan = get_current_plan()
         if not plan:
-            return SYSTEM_PROMPT
-        return SYSTEM_PROMPT + f"\n\n## Active task plan\n{plan}"
+            return _SYSTEM_PROMPT_BASE
+        return _SYSTEM_PROMPT_BASE + f"\n\n## Active task plan\n{plan}"
 
     async def _continue(self) -> ModelResponse:
+        t_model0 = asyncio.get_running_loop().time()
         response = await _call_with_retry(
             self.client,
             on_text_chunk=self._on_text_chunk,
@@ -174,6 +209,7 @@ class CodingAgent:
             messages=self.history,
             tools=TOOL_SCHEMAS,
         )
+        self._last_timings_ms["model_continue"] = round((asyncio.get_running_loop().time() - t_model0) * 1000.0, 1)
         self._last_ai_response = _extract_text(response)
         self.history.append({"role": "assistant", "content": response.content})
         return response
@@ -181,13 +217,13 @@ class CodingAgent:
     async def _agentic_loop(self, first_response: ModelResponse, on_tool_result) -> TaskOutcome:
         response = first_response
 
-        for iteration in range(1, MAX_TOOL_CALLS + 1):
+        for iteration in range(1, _MAX_TOOL_CALLS + 1):
             if response.stop_reason != "tool_use":
                 return TaskOutcome(response=_extract_text(response), reason="done", was_streamed=True)
 
             tool_use_blocks = [b for b in response.content if getattr(b, "type", "") == "tool_use"]
             self._autonomous_steps += len(tool_use_blocks)
-            if self._autonomous_steps > MAX_AUTONOMOUS_STEPS:
+            if self._autonomous_steps > _MAX_AUTONOMOUS_STEPS:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
 
             async def _run_tool(block) -> tuple[str, dict]:
@@ -232,9 +268,9 @@ class CodingAgent:
             if finish_summary is not None:
                 return TaskOutcome(response=finish_summary, reason="done")
 
-            if iteration == MAX_TOOL_CALLS:
+            if iteration == _MAX_TOOL_CALLS:
                 print(
-                    f"\n[agentic loop] Reached max tool calls ({MAX_TOOL_CALLS}). Stopping and returning current response.",
+                    f"\n[agentic loop] Reached max tool calls ({_MAX_TOOL_CALLS}). Stopping and returning current response.",
                     flush=True,
                 )
                 return TaskOutcome(response=_extract_text(response), reason="limit_reached", was_streamed=True)
@@ -264,6 +300,9 @@ class CodingAgent:
 
     async def memory_stats(self) -> dict:
         return await asyncio.to_thread(self.memory.stats)
+
+    def get_last_timings(self) -> dict[str, float]:
+        return dict(self._last_timings_ms)
 
 
 def _to_ollama_tools(tool_schemas: list[dict]) -> list[dict]:
@@ -373,6 +412,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             "messages": [{"role": "system", "content": system}] + _history_to_ollama_messages(history),
             "tools": _to_ollama_tools(tools),
             "stream": bool(on_text_chunk),
+            "keep_alive": OLLAMA_KEEP_ALIVE,
         }
 
         text_parts: list[str] = []
@@ -507,6 +547,7 @@ async def _prune_context(
     max_tokens: int = _TOTAL_BUDGET,
     memory=None,
     client=None,
+    summary_cap_per_turn: int | None = None,
 ) -> tuple[list, list, list]:
     available = max_tokens - _SYSTEM_RESERVE
 
@@ -534,9 +575,13 @@ async def _prune_context(
             break
 
     if memory is not None and len(past) > _MAX_PAST:
-        await asyncio.gather(
-            *(asyncio.to_thread(memory.summarize_old_exchange, dropped) for dropped in past[_MAX_PAST:])
-        )
+        dropped_exchanges = past[_MAX_PAST:]
+        if summary_cap_per_turn is not None:
+            dropped_exchanges = dropped_exchanges[: max(0, summary_cap_per_turn)]
+        if dropped_exchanges:
+            await asyncio.gather(
+                *(asyncio.to_thread(memory.summarize_old_exchange, dropped) for dropped in dropped_exchanges)
+            )
 
     kept_knowledge = []
     for chunk, cost in zip(knowledge, know_costs):
@@ -567,6 +612,4 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
 
 def _extract_text(response: ModelResponse) -> str:
     return "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
-
-
 
