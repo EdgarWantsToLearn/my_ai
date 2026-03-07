@@ -1,15 +1,15 @@
-﻿import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
 
-const BASE_RECONNECT_MS = 800
-const MAX_RECONNECT_MS = 10_000
-const MAX_RECONNECT_ATTEMPTS = 8
+const BASE_RECONNECT_MS = 250
+const MAX_RECONNECT_MS = 3_000
+const MAX_RECONNECT_ATTEMPTS = 12
 
 function jitteredDelay(attempt: number): number {
   const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
-  const jitter = Math.floor(Math.random() * 300)
+  const jitter = Math.floor(Math.random() * 120)
   return exp + jitter
 }
 
@@ -26,13 +26,11 @@ export function useAgent() {
   const manualCloseRef = useRef(false)
 
   const bottomRef = useRef<HTMLDivElement>(null)
+  const messagesContainerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const wsUrl = useMemo(() => resolveWsUrl(), [])
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
 
   useEffect(() => {
     manualCloseRef.current = false
@@ -62,12 +60,20 @@ export function useAgent() {
       wsRef.current = ws
       setWsStatus('connecting')
 
+      const openTimeout = setTimeout(() => {
+        if (ws.readyState === WebSocket.CONNECTING) {
+          try { ws.close() } catch {}
+        }
+      }, 3000)
+
       ws.onopen = () => {
+        clearTimeout(openTimeout)
         reconnectAttemptsRef.current = 0
         setWsStatus('connected')
       }
 
       ws.onclose = () => {
+        clearTimeout(openTimeout)
         wsRef.current = null
         setWsStatus('disconnected')
         clearReconnectTimer()
@@ -75,6 +81,7 @@ export function useAgent() {
       }
 
       ws.onerror = () => {
+        clearTimeout(openTimeout)
         setWsStatus('disconnected')
       }
 
@@ -222,5 +229,11 @@ export function useAgent() {
     loadConversation,
     textareaRef,
     bottomRef,
+    messagesContainerRef,
   }
 }
+
+
+
+
+

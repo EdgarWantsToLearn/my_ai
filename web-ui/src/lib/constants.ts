@@ -1,11 +1,28 @@
-﻿import {
+import {
   FileText, FolderOpen, Code2, Search, MessageSquare, CheckCircle2, ClipboardList,
 } from 'lucide-react'
 import type { ToolIcon } from '@/src/types'
 
 export function resolveWsUrl(): string {
   const fromEnv = process.env.NEXT_PUBLIC_WS_URL?.trim()
-  if (fromEnv) return fromEnv
+  if (fromEnv) {
+    if (typeof window !== 'undefined') {
+      try {
+        const parsed = new URL(fromEnv)
+        const envHost = parsed.hostname.toLowerCase()
+        const isLoopback = envHost === '127.0.0.1' || envHost === 'localhost'
+        const pageHost = window.location.hostname.toLowerCase()
+        const pageIsRemote = pageHost !== '127.0.0.1' && pageHost !== 'localhost'
+        if (isLoopback && pageIsRemote) {
+          parsed.hostname = window.location.hostname
+          return parsed.toString()
+        }
+      } catch {
+        // Keep raw env value if it's not a valid absolute URL.
+      }
+    }
+    return fromEnv
+  }
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -41,3 +58,5 @@ export const STARTER_PROMPTS = [
   'Explain how agent memory works',
   'Search the web for Python asyncio tips',
 ]
+
+
