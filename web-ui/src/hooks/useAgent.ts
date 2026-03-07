@@ -3,21 +3,14 @@ import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
 
-const BASE_RECONNECT_MS = 120
-const MAX_RECONNECT_MS = 1_000
+const BASE_RECONNECT_MS = 600
+const MAX_RECONNECT_MS = 8_000
 const MAX_RECONNECT_ATTEMPTS = 12
-const FAST_RETRY_COUNT = 6
-const FAST_RETRY_MS = 80
 
 function jitteredDelay(attempt: number): number {
   const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
-  const jitter = Math.floor(Math.random() * 60)
+  const jitter = Math.floor(Math.random() * 250)
   return exp + jitter
-}
-
-function connectTimeoutForAttempt(attempt: number): number {
-  if (attempt <= 3) return 900
-  return 1_300
 }
 
 export function useAgent() {
@@ -50,43 +43,29 @@ export function useAgent() {
 
     function scheduleReconnect(connect: () => void) {
       if (manualCloseRef.current) return
-
       if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
         setWsStatus('disconnected')
         return
       }
 
       reconnectAttemptsRef.current += 1
-      const attempt = reconnectAttemptsRef.current
-      const delay = attempt <= FAST_RETRY_COUNT
-        ? FAST_RETRY_MS
-        : jitteredDelay(attempt - FAST_RETRY_COUNT)
-
+      const delay = jitteredDelay(reconnectAttemptsRef.current)
       reconnectTimerRef.current = setTimeout(connect, delay)
     }
 
     function connect() {
       if (manualCloseRef.current) return
 
-      const attempt = reconnectAttemptsRef.current
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       setWsStatus('connecting')
 
-      const openTimeout = setTimeout(() => {
-        if (ws.readyState === WebSocket.CONNECTING) {
-          try { ws.close() } catch {}
-        }
-      }, connectTimeoutForAttempt(attempt + 1))
-
       ws.onopen = () => {
-        clearTimeout(openTimeout)
         reconnectAttemptsRef.current = 0
         setWsStatus('connected')
       }
 
       ws.onclose = () => {
-        clearTimeout(openTimeout)
         wsRef.current = null
         clearReconnectTimer()
 
@@ -105,7 +84,7 @@ export function useAgent() {
       }
 
       ws.onerror = () => {
-        clearTimeout(openTimeout)
+        // Let onclose drive reconnect policy and UI status changes.
       }
 
       ws.onmessage = (event: MessageEvent) => {
