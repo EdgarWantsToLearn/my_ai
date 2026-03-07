@@ -15,7 +15,7 @@ export function StatusPill({
     return (
       <div className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-slate-500 bg-white/4 border border-white/8">
         <Loader2 size={10} className="animate-spin" />
-        Connecting…
+        Connecting...
       </div>
     )
   }
@@ -31,10 +31,14 @@ export function StatusPill({
 
   const active = agentStatus !== 'idle'
   const connectHint = telemetry?.lastConnectMs != null
-    ? `${telemetry.lastConnectMs}ms ? retry ${telemetry.reconnectAttempts}`
+    ? `${telemetry.lastConnectMs}ms - retry ${telemetry.reconnectAttempts}`
     : undefined
+
   const labels: Record<AgentStatus, string> = {
-    idle: 'Ready', thinking: 'Thinking…', streaming: 'Responding…', needs_input: 'Awaiting input',
+    idle: 'Ready',
+    thinking: 'Thinking...',
+    streaming: 'Responding...',
+    needs_input: 'Awaiting input',
   }
 
   return (
@@ -44,7 +48,8 @@ export function StatusPill({
       active
         ? 'bg-primary/12 border border-primary/30 text-indigo-300'
         : 'bg-emerald-500/8 border border-emerald-500/20 text-emerald-300'
-    }`}>
+    }`}
+    >
       <motion.span
         className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${active ? 'bg-indigo-400' : 'bg-emerald-500'}`}
         animate={active ? { opacity: [1, 0.3, 1] } : { opacity: 1 }}

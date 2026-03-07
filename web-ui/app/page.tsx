@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUp, RefreshCw, MessageSquare, PanelLeft, PanelLeftClose, Menu, SquarePen } from 'lucide-react'
+import { ArrowUp, RefreshCw, MessageSquare, PanelLeft, PanelLeftClose, Menu } from 'lucide-react'
 import { SPRING } from '@/src/lib/constants'
 import { useAgent } from '@/src/hooks/useAgent'
 import { useConversations } from '@/src/hooks/useConversations'
@@ -82,9 +82,9 @@ export default function ChatPage() {
 
   const {
     messages, input, setInput,
-    wsStatus, agentStatus, canSend,
+    wsStatus, agentStatus, wsTelemetry, canSend,
     handleSend, handleReset, loadConversation,
-    textareaRef, bottomRef,
+    textareaRef, bottomRef, messagesContainerRef,
   } = useAgent()
 
   const { conversations, saveConversation, deleteConversation } = useConversations()
@@ -121,7 +121,16 @@ export default function ChatPage() {
     if (isMobile) setIsSidebarOpen(false)
   }
 
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`
+  }, [input, textareaRef])
   const showCenteredComposer = messages.length === 0
+  const mobileTopInset = 'env(safe-area-inset-top)'
+  const mobileBottomInset = 'env(safe-area-inset-bottom)'
 
   return (
     /*
@@ -163,27 +172,6 @@ export default function ChatPage() {
         )}
       </AnimatePresence>
 
-      {/* Mobile fallback toggle: keeps sidebar reachable on all devices */}
-      <AnimatePresence>
-        {isMobile && !isSidebarOpen && (
-          <motion.button
-            key="mobile-sidebar-fab"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 10 }}
-            transition={{ duration: 0.18 }}
-            onClick={() => setIsSidebarOpen(true)}
-            title="Open sidebar"
-            aria-label="Open sidebar"
-            className="fixed left-3 top-3 z-[45] w-11 h-11 rounded-full
-                       flex items-center justify-center
-                       bg-sidebar text-foreground border border-white/[0.14]
-                       shadow-[var(--shadow-primary)]"
-          >
-            <Menu size={19} />
-          </motion.button>
-        )}
-      </AnimatePresence>
 
       {/* ── Main column ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col flex-1 min-w-0 min-h-0 relative">
@@ -191,35 +179,45 @@ export default function ChatPage() {
         {/* ── Mobile header — rendered via JS state, not CSS breakpoints ──────── */}
         {/*    CSS md: breakpoints are unreliable without a viewport meta tag    */}
         {isMobile && (
-          <div className="flex flex-shrink-0 items-center justify-between
-                          px-2 h-[52px] z-20
-                          border-b border-white/[0.06] bg-surface">
+          <header className="flex flex-shrink-0 items-center justify-between
+                             px-3 h-14 z-20
+                             pt-[env(safe-area-inset-top)]
+                             min-h-[calc(56px+env(safe-area-inset-top))]
+                             border-b border-white/[0.06] bg-surface">
 
-            {/* Hamburger — opens the sidebar drawer */}
-            <button
-              onClick={() => setIsSidebarOpen(true)}
-              title="Open sidebar"
-              className="w-10 h-10 flex items-center justify-center rounded-xl
-                         text-foreground hover:bg-white/[0.07]
-                         transition-colors duration-150"
-            >
-              <Menu size={20} />
-            </button>
+            <div className="flex items-center gap-1 min-w-0">
+              <button
+                onClick={() => setIsSidebarOpen(true)}
+                title="Open sidebar"
+                className="w-8 h-8 rounded-lg flex items-center justify-center
+                           text-muted hover:text-foreground hover:bg-white/[0.06]
+                           transition-colors duration-150"
+              >
+                <Menu size={16} />
+              </button>
 
-            <span className="text-sm font-medium text-foreground tracking-tight">
-              AI Agent
-            </span>
+              <div className="w-px h-4 bg-white/[0.08] mx-1" />
+              <StarburstIcon size={14} />
+              <span className="text-xs font-medium text-foreground tracking-tight ml-1 truncate">
+                Gnosis
+              </span>
+            </div>
 
-            <button
-              onClick={handleNew}
-              title="New chat"
-              className="w-10 h-10 flex items-center justify-center rounded-xl
-                         text-foreground hover:bg-white/[0.07]
-                         transition-colors duration-150"
-            >
-              <SquarePen size={17} strokeWidth={1.8} />
-            </button>
-          </div>
+            <div className="flex items-center gap-1">
+              <div className="scale-[0.92] origin-right">
+                <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
+              </div>
+              <button
+                onClick={handleReset}
+                title="Reset conversation"
+                className="w-8 h-8 rounded-lg flex items-center justify-center
+                           text-hint hover:text-muted hover:bg-white/[0.05]
+                           transition-colors duration-150"
+              >
+                <RefreshCw size={12} />
+              </button>
+            </div>
+          </header>
         )}
 
         {/* ── Desktop header ─────────────────────────────────────────────────── */}
@@ -269,12 +267,12 @@ export default function ChatPage() {
 
             <StarburstIcon size={18} />
             <span className="text-sm font-medium text-foreground tracking-tight ml-1.5">
-              AI Agent
+              Gnosis
             </span>
           </div>
 
           <div className="flex items-center gap-2">
-            <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} />
+            <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
             <button
               onClick={handleReset}
               title="Reset conversation"
@@ -287,7 +285,7 @@ export default function ChatPage() {
         )}
 
         {/* ── Message list ──────────────────────────────────────────────────── */}
-        <div className="flex-1 overflow-y-auto px-4 py-6 z-10 relative">
+        <div ref={messagesContainerRef} className="flex-1 overflow-y-auto px-4 pt-6 pb-8 md:pb-6 z-10 relative">
 
           {/* ── Welcome / empty state ── */}
           {messages.length === 0 && (
@@ -295,17 +293,17 @@ export default function ChatPage() {
               initial={{ opacity: 0, y: 14 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.08, ...SPRING }}
-              className={`flex flex-col items-center justify-center min-h-full text-center gap-7 ${showCenteredComposer ? 'pb-44 md:pb-52 -translate-y-6' : 'pb-10'}`}
+              className={`flex flex-col items-center justify-center min-h-full text-center gap-7 ${showCenteredComposer ? 'pb-[30vh] md:pb-52 -translate-y-2 md:-translate-y-6' : 'pb-10'}` }
             >
               {/* Starburst accent mark */}
               <StarburstIcon size={44} />
 
               {/* Serif greeting */}
               <div className="space-y-2.5">
-                <h1 className="font-serif text-[2.75rem] leading-[1.05] font-normal text-foreground">
+                <h1 className="font-serif text-[clamp(3.2rem,13vw,4.5rem)] md:text-[2.75rem] leading-[1.02] font-normal text-foreground">
                   {greeting}
                 </h1>
-                <p className="text-sm text-hint max-w-[22rem] leading-relaxed mx-auto">
+                <p className="text-[clamp(1rem,4.8vw,1.2rem)] md:text-sm text-hint max-w-[22rem] leading-relaxed mx-auto">
                   Your autonomous coding agent - ready to&nbsp;build, debug,
                   and&nbsp;explore.
                 </p>
@@ -357,8 +355,13 @@ export default function ChatPage() {
           transition={{ duration: 0.28, ease: 'easeInOut' }}
           className={
             showCenteredComposer
-              ? 'absolute inset-x-0 bottom-0 top-[52px] md:top-0 z-20 px-4 flex items-end justify-center pb-28 md:pb-48 pointer-events-none'
+              ? 'absolute inset-x-0 bottom-0 top-[52px] md:top-0 z-20 px-4 flex items-end justify-center md:pb-48 pointer-events-none'
               : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'
+          }
+          style={
+            showCenteredComposer && isMobile
+              ? { top: `calc(56px + ${mobileTopInset})`, paddingBottom: `calc(22px + ${mobileBottomInset})` }
+              : undefined
           }
         >
 
@@ -385,7 +388,7 @@ export default function ChatPage() {
           {/* Floating composer panel */}
           <div className={`max-w-3xl mx-auto ${showCenteredComposer ? 'w-full pointer-events-auto' : ''}`}>
             <div
-              className="rounded-2xl bg-elevated border border-white/[0.10]"
+              className={`bg-elevated border border-white/[0.10] ${showCenteredComposer && isMobile ? 'rounded-[30px]' : 'rounded-2xl'}`}
               style={{ boxShadow: 'var(--shadow-primary-lg)' }}
             >
               <textarea
@@ -414,8 +417,12 @@ export default function ChatPage() {
                            placeholder:text-hint
                            outline-none resize-none leading-relaxed
                            disabled:opacity-40
-                           px-5 pt-4 pb-2"
-                style={{ height: '52px', minHeight: '52px', maxHeight: '120px' }}
+                           px-5 pt-4 pb-3 md:pb-2 pr-6"
+                style={{
+                  height: showCenteredComposer && isMobile ? '152px' : '52px',
+                  minHeight: showCenteredComposer && isMobile ? '152px' : '52px',
+                  maxHeight: showCenteredComposer && isMobile ? '180px' : '120px',
+                }}
               />
 
               {/* Bottom toolbar */}
@@ -450,6 +457,14 @@ export default function ChatPage() {
     </div>
   )
 }
+
+
+
+
+
+
+
+
 
 
 
