@@ -350,9 +350,7 @@ export default function ChatPage() {
         </div>
 
         {/* ── Input bar ─────────────────────────────────────────────────────── */}
-        <motion.div
-          layout
-          transition={{ duration: 0.28, ease: 'easeInOut' }}
+        <div
           className={
             showCenteredComposer
               ? 'absolute inset-x-0 bottom-0 top-[52px] md:top-0 z-20 px-4 flex items-end justify-center md:pb-48 pointer-events-none'
@@ -450,7 +448,7 @@ export default function ChatPage() {
 
           </div>
 
-        </motion.div>
+        </div>
 
       </div>
 
