@@ -121,6 +121,8 @@ export default function ChatPage() {
     if (isMobile) setIsSidebarOpen(false)
   }
 
+  const showCenteredComposer = messages.length === 0
+
   return (
     /*
      * Three-layer depth model (matches globals.css tokens):
@@ -293,7 +295,7 @@ export default function ChatPage() {
               initial={{ opacity: 0, y: 14 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.08, ...SPRING }}
-              className="flex flex-col items-center justify-center min-h-full text-center gap-7 pb-10"
+              className={`flex flex-col items-center justify-center min-h-full text-center gap-7 ${showCenteredComposer ? 'pb-44 md:pb-52 -translate-y-6' : 'pb-10'}`}
             >
               {/* Starburst accent mark */}
               <StarburstIcon size={44} />
@@ -350,7 +352,15 @@ export default function ChatPage() {
         </div>
 
         {/* â”€â”€ Input bar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
-        <div className="flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface">
+        <motion.div
+          layout
+          transition={{ duration: 0.28, ease: 'easeInOut' }}
+          className={
+            showCenteredComposer
+              ? 'absolute inset-0 z-20 px-4 flex items-end justify-center pb-40 md:pb-48 pointer-events-none'
+              : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'
+          }
+        >
 
           {/* Needs-input banner */}
           <AnimatePresence>
@@ -373,7 +383,7 @@ export default function ChatPage() {
           </AnimatePresence>
 
           {/* Floating composer panel */}
-          <div className="max-w-3xl mx-auto">
+          <div className={`max-w-3xl mx-auto ${showCenteredComposer ? 'w-full pointer-events-auto' : ''}`}>
             <div
               className="rounded-2xl bg-elevated border border-white/[0.10]"
               style={{ boxShadow: 'var(--shadow-primary-lg)' }}
@@ -433,13 +443,17 @@ export default function ChatPage() {
 
           </div>
 
-        </div>
+        </motion.div>
 
       </div>
 
     </div>
   )
 }
+
+
+
+
 
 
 
