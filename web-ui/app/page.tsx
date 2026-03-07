@@ -164,42 +164,43 @@ export default function ChatPage() {
       {/* ── Main column ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col flex-1 min-w-0">
 
-        {/* ── Mobile-only header (md:hidden) ────────────────────────────────── */}
-        {/*    Large tap targets, universally-recognisable icons, always visible  */}
-        <div className="flex md:hidden flex-shrink-0 items-center justify-between
-                        px-2 h-[52px] z-20
-                        border-b border-white/[0.06] bg-surface">
+        {/* ── Mobile header — rendered via JS state, not CSS breakpoints ──────── */}
+        {/*    CSS md: breakpoints are unreliable without a viewport meta tag    */}
+        {isMobile && (
+          <div className="flex flex-shrink-0 items-center justify-between
+                          px-2 h-[52px] z-20
+                          border-b border-white/[0.06] bg-surface">
 
-          {/* Hamburger — opens the sidebar drawer */}
-          <button
-            onClick={() => setIsSidebarOpen(true)}
-            title="Open sidebar"
-            className="w-10 h-10 flex items-center justify-center rounded-xl
-                       text-foreground hover:bg-white/[0.07]
-                       transition-colors duration-150"
-          >
-            <Menu size={20} />
-          </button>
+            {/* Hamburger — opens the sidebar drawer */}
+            <button
+              onClick={() => setIsSidebarOpen(true)}
+              title="Open sidebar"
+              className="w-10 h-10 flex items-center justify-center rounded-xl
+                         text-foreground hover:bg-white/[0.07]
+                         transition-colors duration-150"
+            >
+              <Menu size={20} />
+            </button>
 
-          {/* App title centred between the two icon buttons */}
-          <span className="text-sm font-medium text-foreground tracking-tight">
-            AI Agent
-          </span>
+            <span className="text-sm font-medium text-foreground tracking-tight">
+              AI Agent
+            </span>
 
-          {/* New Chat — mirrors the sidebar button for one-tap access */}
-          <button
-            onClick={handleNew}
-            title="New chat"
-            className="w-10 h-10 flex items-center justify-center rounded-xl
-                       text-foreground hover:bg-white/[0.07]
-                       transition-colors duration-150"
-          >
-            <SquarePen size={17} strokeWidth={1.8} />
-          </button>
-        </div>
+            <button
+              onClick={handleNew}
+              title="New chat"
+              className="w-10 h-10 flex items-center justify-center rounded-xl
+                         text-foreground hover:bg-white/[0.07]
+                         transition-colors duration-150"
+            >
+              <SquarePen size={17} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
 
-        {/* ── Desktop header (hidden on mobile) ─────────────────────────────── */}
-        <header className="hidden md:flex flex-shrink-0 items-center justify-between px-3 h-[52px] z-20 border-b border-white/[0.06] bg-surface">
+        {/* ── Desktop header ─────────────────────────────────────────────────── */}
+        {!isMobile && (
+        <header className="flex flex-shrink-0 items-center justify-between px-3 h-[52px] z-20 border-b border-white/[0.06] bg-surface">
 
           <div className="flex items-center gap-1">
 
@@ -259,6 +260,7 @@ export default function ChatPage() {
             </button>
           </div>
         </header>
+        )}
 
         {/* ── Message list ──────────────────────────────────────────────────── */}
         <div className="flex-1 overflow-y-auto px-4 py-6 z-10 relative">

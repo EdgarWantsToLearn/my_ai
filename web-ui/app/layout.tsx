@@ -1,4 +1,4 @@
-import type { Metadata } from 'next'
+import type { Metadata, Viewport } from 'next'
 import { Geist, Geist_Mono, Newsreader } from 'next/font/google'
 import './globals.css'
 
@@ -23,6 +23,11 @@ const newsreader = Newsreader({
 export const metadata: Metadata = {
   title: 'AI Agent',
   description: 'Autonomous coding agent powered by Claude',
+}
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
