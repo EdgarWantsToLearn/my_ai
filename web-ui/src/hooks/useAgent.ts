@@ -3,11 +3,11 @@ import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
 
-const BASE_RECONNECT_MS = 180
-const MAX_RECONNECT_MS = 1_500
-const MAX_RECONNECT_ATTEMPTS = 20
-const FAST_RETRY_COUNT = 5
-const FAST_RETRY_MS = 120
+const BASE_RECONNECT_MS = 120
+const MAX_RECONNECT_MS = 1_000
+const MAX_RECONNECT_ATTEMPTS = 12
+const FAST_RETRY_COUNT = 6
+const FAST_RETRY_MS = 80
 
 function jitteredDelay(attempt: number): number {
   const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
@@ -16,21 +16,8 @@ function jitteredDelay(attempt: number): number {
 }
 
 function connectTimeoutForAttempt(attempt: number): number {
-  if (attempt <= 3) return 1_200
-  return 2_000
-}
-
-function buildWsCandidates(primaryUrl: string): string[] {
-  const candidates = new Set<string>([primaryUrl])
-
-  if (typeof window !== 'undefined') {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const { hostname, host } = window.location
-    candidates.add(`${protocol}//${hostname}:8000/ws`)
-    candidates.add(`${protocol}//${host}/ws`)
-  }
-
-  return [...candidates]
+  if (attempt <= 3) return 900
+  return 1_300
 }
 
 export function useAgent() {
@@ -50,7 +37,6 @@ export function useAgent() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const wsUrl = useMemo(() => resolveWsUrl(), [])
-  const wsCandidates = useMemo(() => buildWsCandidates(wsUrl), [wsUrl])
 
   useEffect(() => {
     manualCloseRef.current = false
@@ -83,10 +69,7 @@ export function useAgent() {
       if (manualCloseRef.current) return
 
       const attempt = reconnectAttemptsRef.current
-      const candidateIndex = attempt % wsCandidates.length
-      const targetUrl = wsCandidates[candidateIndex] ?? wsCandidates[0] ?? wsUrl
-
-      const ws = new WebSocket(targetUrl)
+      const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       setWsStatus('connecting')
 
@@ -213,7 +196,7 @@ export function useAgent() {
       wsRef.current = null
       ws?.close()
     }
-  }, [wsCandidates, wsUrl])
+  }, [wsUrl])
 
   const handleSend = useCallback(() => {
     const text = input.trim()
