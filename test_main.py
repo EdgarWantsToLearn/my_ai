@@ -75,7 +75,6 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
     """
     Patches four external dependencies before each test:
 
-      agent.core.anthropic.AsyncAnthropic — no real Anthropic client created
       agent.core.Memory                   — no ChromaDB / filesystem access
       agent.core.load_plan                — no data/active_plan.json access
       agent.core._call_with_retry         — no Anthropic API calls (AsyncMock)
@@ -83,13 +82,6 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
     """
 
     def setUp(self):
-        # ── AsyncAnthropic client ──────────────────────────────────────────────
-        # Prevents the real AsyncAnthropic constructor from running.
-        # _call_with_retry is mocked separately; the client object itself is
-        # never used directly in these tests (memory always returns empty lists,
-        # so _count_tokens_native is never called).
-        self.anthropic_patcher = patch("agent.core.anthropic.AsyncAnthropic")
-        self.mock_anthropic = self.anthropic_patcher.start()
 
         # ── Memory (ChromaDB) ──────────────────────────────────────────────────
         self.memory_patcher = patch("agent.core.Memory")
@@ -128,7 +120,6 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
         self.agent = CodingAgent()
 
     def tearDown(self):
-        self.anthropic_patcher.stop()
         self.memory_patcher.stop()
         self.plan_patcher.stop()
         self.api_patcher.stop()
@@ -405,3 +396,5 @@ class TestCircuitBreaker(AgentTestBase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+

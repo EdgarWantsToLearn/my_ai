@@ -1,4 +1,4 @@
-﻿'use client'
+'use client'
 
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
@@ -6,6 +6,8 @@ import { SquarePen, Trash2 } from 'lucide-react'
 import type { ConversationRecord } from '@/src/types'
 
 const EASE: [number, number, number, number] = [0.4, 0, 0.2, 1]
+const DESKTOP_SIDEBAR_WIDTH = 260
+const MOBILE_SIDEBAR_WIDTH = '82vw'
 const DURATION = 0.24
 
 const mobileVariants = {
@@ -48,7 +50,7 @@ function SidebarContent({
   onDelete: (id: string) => void
 }) {
   return (
-    <div className="w-[260px] h-full flex flex-col">
+    <div className="w-full h-full flex flex-col">
       <div className="flex-shrink-0 px-3 pt-4 pb-3">
         <button
           onClick={onNew}
@@ -164,8 +166,11 @@ export function Sidebar({
         variants={mobileVariants}
         animate={isOpen ? 'open' : 'closed'}
         transition={{ ease: EASE, duration: DURATION }}
-        className="fixed inset-y-0 left-0 z-50 w-[260px] bg-sidebar"
-        style={{ borderRight: '1px solid rgba(255,255,255,0.08)' }}
+        className="fixed inset-y-0 left-0 z-50 max-w-[320px] min-w-[250px] bg-sidebar"
+        style={{
+          width: MOBILE_SIDEBAR_WIDTH,
+          borderRight: '1px solid rgba(255,255,255,0.08)',
+        }}
       >
         <SidebarContent {...contentProps} />
       </motion.aside>
@@ -175,15 +180,15 @@ export function Sidebar({
   return (
     <motion.aside
       initial={false}
-      variants={mobileVariants}
-      animate={isOpen ? 'open' : 'closed'}
+      animate={{ width: isOpen ? DESKTOP_SIDEBAR_WIDTH : 0 }}
       transition={{ ease: EASE, duration: DURATION }}
-      className="fixed top-[52px] bottom-0 left-0 z-30 w-[260px] bg-sidebar"
+      className="relative z-20 h-full flex-shrink-0 overflow-hidden bg-sidebar"
       style={{ borderRight: '1px solid rgba(255,255,255,0.08)' }}
     >
       <motion.div
         animate={{ opacity: isOpen ? 1 : 0 }}
         transition={{ ease: EASE, duration: DURATION * 0.7, delay: isOpen ? 0.08 : 0 }}
+        className="h-full"
       >
         <SidebarContent {...contentProps} />
       </motion.div>

@@ -5,7 +5,6 @@ Usage: python main.py
 
 import asyncio
 import os
-import anthropic
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -333,22 +332,6 @@ async def main():
 
         except (KeyboardInterrupt, asyncio.CancelledError):
             console.print("\n[dim]Interrupted.[/dim]")
-            is_continuation = False
-            pending_input   = None
-        except anthropic.AuthenticationError:
-            console.print("[bold red]Authentication failed.[/bold red] Check your ANTHROPIC_API_KEY in .env")
-            is_continuation = False
-            pending_input   = None
-        except anthropic.RateLimitError:
-            console.print("[bold red]Rate limit exhausted after all retries.[/bold red] Wait a moment and try again.")
-            is_continuation = False
-            pending_input   = None
-        except anthropic.InternalServerError as e:
-            console.print(f"[bold red]Anthropic server error ({e.status_code}) after all retries.[/bold red] Try again shortly.")
-            is_continuation = False
-            pending_input   = None
-        except anthropic.APIConnectionError:
-            console.print("[bold red]Connection failed after all retries.[/bold red] Check your internet connection.")
             is_continuation = False
             pending_input   = None
         except Exception as e:
