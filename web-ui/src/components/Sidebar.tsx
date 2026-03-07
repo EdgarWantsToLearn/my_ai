@@ -13,14 +13,6 @@ const mobileVariants = {
   closed: { x: '-100%' },
 }
 
-const MOCK_CONVERSATIONS: ConversationRecord[] = [
-  { id: 'mock-1', title: 'React Setup Details', ts: 0, messages: [] },
-  { id: 'mock-2', title: 'Python bug fix in parser', ts: 0, messages: [] },
-  { id: 'mock-3', title: 'Docker Compose config', ts: 0, messages: [] },
-  { id: 'mock-4', title: 'Tailwind v4 migration notes', ts: 0, messages: [] },
-  { id: 'mock-5', title: 'Fix WebSocket reconnect loop', ts: 0, messages: [] },
-]
-
 function relativeTime(ts: number): string {
   if (ts <= 0) return 'recent'
   const diff = Date.now() - ts
@@ -85,6 +77,10 @@ function SidebarContent({
       </p>
 
       <div className="flex-1 overflow-y-auto pb-4">
+        {displayList.length === 0 && (
+          <p className="px-4 py-2 text-xs text-hint">No chats yet</p>
+        )}
+
         {displayList.map((conv) => {
           const isActive = activeId === conv.id
           return (
@@ -126,12 +122,13 @@ function SidebarContent({
                   onDelete(conv.id)
                 }}
                 title="Delete"
-                className="flex-shrink-0 mt-0.5
-                           opacity-0 group-hover:opacity-100
-                           transition-opacity duration-150
-                           text-hint hover:text-foreground"
+                className="flex-shrink-0 mt-0.5 w-7 h-7 rounded-md
+                           flex items-center justify-center
+                           opacity-70 hover:opacity-100
+                           transition-all duration-150
+                           text-hint hover:text-foreground hover:bg-white/[0.06]"
               >
-                <Trash2 size={11} />
+                <Trash2 size={13} />
               </button>
             </div>
           )
@@ -157,7 +154,7 @@ export function Sidebar({
     setMounted(true)
   }, [])
 
-  const displayList = mounted && conversations.length > 0 ? conversations : MOCK_CONVERSATIONS
+  const displayList = mounted ? conversations : []
   const contentProps = { onNew, displayList, activeId, onSelect, onDelete }
 
   if (isMobile) {
@@ -193,4 +190,3 @@ export function Sidebar({
     </motion.aside>
   )
 }
-
