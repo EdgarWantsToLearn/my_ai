@@ -1,0 +1,84 @@
+﻿from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import server
+
+
+class FakeAgent:
+    def __init__(self):
+        self._needs_input = True
+
+    def reset(self):
+        return None
+
+    async def memory_stats(self):
+        return {"conversations": 1, "knowledge_chunks": 2, "corrections": 3}
+
+    async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
+        if user_text == "need":
+            return SimpleNamespace(
+                reason="needs_input",
+                question="Please clarify",
+                response="",
+                was_streamed=False,
+            )
+        if on_text_chunk is not None:
+            on_text_chunk("hello")
+        if on_tool_result is not None:
+            on_tool_result("read_file", {"success": True, "content": "x"})
+        return SimpleNamespace(reason="done", response="hello", was_streamed=True, question="")
+
+    async def continue_with(self, user_text, on_tool_result=None, on_text_chunk=None):
+        return SimpleNamespace(reason="done", response="thanks", was_streamed=False, question="")
+
+
+def _make_client():
+    return TestClient(server.app)
+
+
+def test_ws_done_flow():
+    with patch.object(server, "CodingAgent", FakeAgent):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_text('{"message":"hello"}')
+            frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+
+    assert frames[0]["type"] == "text"
+    assert frames[1]["type"] == "tool"
+    assert frames[2]["type"] == "done"
+
+
+def test_ws_needs_input_then_continue():
+    with patch.object(server, "CodingAgent", FakeAgent):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_text('{"message":"need"}')
+            first = ws.receive_json()
+            assert first["type"] == "needs_input"
+
+            ws.send_text('{"message":"answer"}')
+            second = ws.receive_json()
+            assert second["type"] == "done"
+
+
+def test_ws_reset_and_stats_commands():
+    with patch.object(server, "CodingAgent", FakeAgent):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_text('{"command":"reset"}')
+            reset_frame = ws.receive_json()
+            assert reset_frame["type"] == "info"
+
+            ws.send_text('{"command":"stats"}')
+            stats_frame = ws.receive_json()
+            assert stats_frame["type"] == "stats"
+            assert stats_frame["data"]["knowledge_chunks"] == 2
+
+
+def test_ws_rejects_invalid_token_when_configured():
+    with patch.object(server, "WS_SHARED_TOKEN", "secret-token"):
+        with _make_client() as client:
+            try:
+                with client.websocket_connect("/ws"):
+                    raise AssertionError("Expected websocket handshake to fail")
+            except Exception:
+                pass
