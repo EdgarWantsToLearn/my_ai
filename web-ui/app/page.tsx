@@ -304,7 +304,7 @@ export default function ChatPage() {
                   {greeting}
                 </h1>
                 <p className="text-sm text-hint max-w-[22rem] leading-relaxed mx-auto">
-                  Your autonomous coding agent â€” ready to&nbsp;build, debug,
+                  Your autonomous coding agent - ready to&nbsp;build, debug,
                   and&nbsp;explore.
                 </p>
               </div>
@@ -367,7 +367,7 @@ export default function ChatPage() {
                            bg-amber-500/[0.07] border border-amber-500/20"
               >
                 <MessageSquare size={11} />
-                <span>Replying to agent&apos;s question â€” type your answer below</span>
+                <span>Replying to agent&apos;s question - type your answer below</span>
               </motion.div>
             )}
           </AnimatePresence>
@@ -394,8 +394,8 @@ export default function ChatPage() {
                   }
                 }}
                 placeholder={
-                  agentStatus === 'needs_input' ? 'Type your reply to the agentâ€¦'
-                    : wsStatus !== 'connected'  ? 'Connecting to agent serverâ€¦'
+                  agentStatus === 'needs_input' ? 'Type your reply to the agent...'
+                    : wsStatus !== 'connected'  ? 'Connecting to agent server...'
                     : 'How can I help you today?'
                 }
                 disabled={wsStatus !== 'connected'}
@@ -440,6 +440,7 @@ export default function ChatPage() {
     </div>
   )
 }
+
 
 
 
