@@ -1,7 +1,6 @@
 ﻿import { useState, useCallback } from 'react'
 import type { Msg, ConversationRecord } from '@/src/types'
-
-const newId = () => crypto.randomUUID()
+import { uid } from '@/src/lib/utils'
 
 const STORAGE_KEY = 'my_ai_conversations'
 
@@ -28,7 +27,7 @@ export function useConversations() {
     if (!firstUser) return null
 
     const title = (firstUser as { text: string }).text.slice(0, 50)
-    const id = existingId ?? newId()
+    const id = existingId ?? uid()
 
     setConversations((prev) => {
       const exists = prev.some((c) => c.id === id)

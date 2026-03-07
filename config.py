@@ -60,6 +60,10 @@ CORS_ALLOWED_ORIGINS = _env_csv(
     ["http://localhost:3000", "http://127.0.0.1:3000"],
 )
 
+# Browsers include Origin for WebSockets; non-browser clients may omit it.
+# Keep this disabled by default so origin-less requests are rejected.
+ALLOW_MISSING_ORIGIN = _env_bool("ALLOW_MISSING_ORIGIN", False)
+
 # Optional WS auth token: when set, clients must send matching x-agent-token.
 WS_SHARED_TOKEN = os.getenv("WS_SHARED_TOKEN", "").strip()
 
