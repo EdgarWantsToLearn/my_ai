@@ -1,9 +1,19 @@
-import {
+﻿import {
   FileText, FolderOpen, Code2, Search, MessageSquare, CheckCircle2, ClipboardList,
 } from 'lucide-react'
 import type { ToolIcon } from '@/src/types'
 
-export const WS_URL = 'ws://192.168.0.107:8000/ws'
+export function resolveWsUrl(): string {
+  const fromEnv = process.env.NEXT_PUBLIC_WS_URL?.trim()
+  if (fromEnv) return fromEnv
+
+  if (typeof window !== 'undefined') {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${protocol}//${window.location.host}/ws`
+  }
+
+  return 'ws://127.0.0.1:8000/ws'
+}
 
 export const TOOL_META: Record<string, { label: string; Icon: ToolIcon; accent: string }> = {
   read_file:              { label: 'Reading file',    Icon: FileText as ToolIcon,     accent: '#3b82f6' },

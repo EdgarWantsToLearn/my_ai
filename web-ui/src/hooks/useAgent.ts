@@ -1,7 +1,17 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
-import { WS_URL } from '@/src/lib/constants'
+﻿import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
+
+const BASE_RECONNECT_MS = 800
+const MAX_RECONNECT_MS = 10_000
+const MAX_RECONNECT_ATTEMPTS = 8
+
+function jitteredDelay(attempt: number): number {
+  const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
+  const jitter = Math.floor(Math.random() * 300)
+  return exp + jitter
+}
 
 export function useAgent() {
   const [messages, setMessages] = useState<Msg[]>([])
@@ -11,28 +21,61 @@ export function useAgent() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const streamIdRef = useRef<string | null>(null)
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reconnectAttemptsRef = useRef(0)
+  const manualCloseRef = useRef(false)
+
   const bottomRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
-  // ── Auto-scroll ─────────────────────────────────────────────────────────────
+  const wsUrl = useMemo(() => resolveWsUrl(), [])
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  // ── WebSocket lifecycle ──────────────────────────────────────────────────────
   useEffect(() => {
-    let ws: WebSocket
-    let reconnectTimer: ReturnType<typeof setTimeout>
+    manualCloseRef.current = false
+
+    function clearReconnectTimer() {
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+    }
+
+    function scheduleReconnect(connect: () => void) {
+      if (manualCloseRef.current) return
+      if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        setWsStatus('disconnected')
+        return
+      }
+      reconnectAttemptsRef.current += 1
+      const delay = jitteredDelay(reconnectAttemptsRef.current)
+      reconnectTimerRef.current = setTimeout(connect, delay)
+    }
 
     function connect() {
-      ws = new WebSocket(WS_URL)
+      if (manualCloseRef.current) return
+
+      const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       setWsStatus('connecting')
 
-      ws.onopen = () => setWsStatus('connected')
+      ws.onopen = () => {
+        reconnectAttemptsRef.current = 0
+        setWsStatus('connected')
+      }
+
       ws.onclose = () => {
+        wsRef.current = null
         setWsStatus('disconnected')
-        reconnectTimer = setTimeout(connect, 3000)
+        clearReconnectTimer()
+        scheduleReconnect(connect)
+      }
+
+      ws.onerror = () => {
+        setWsStatus('disconnected')
       }
 
       ws.onmessage = (event: MessageEvent) => {
@@ -41,7 +84,6 @@ export function useAgent() {
         catch { return }
 
         switch (frame.type) {
-
           case 'text': {
             setAgentStatus('streaming')
             const chunk = String(frame.content ?? '')
@@ -116,20 +158,29 @@ export function useAgent() {
     }
 
     connect()
-    return () => { clearTimeout(reconnectTimer); ws?.close() }
-  }, [])
 
-  // ── Send ────────────────────────────────────────────────────────────────────
+    return () => {
+      manualCloseRef.current = true
+      clearReconnectTimer()
+      const ws = wsRef.current
+      wsRef.current = null
+      ws?.close()
+    }
+  }, [wsUrl])
+
   const handleSend = useCallback(() => {
     const text = input.trim()
+    const ws = wsRef.current
     if (
       !text ||
       wsStatus !== 'connected' ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
       agentStatus === 'thinking' ||
       agentStatus === 'streaming'
     ) return
 
-    wsRef.current?.send(JSON.stringify({ message: text }))
+    ws.send(JSON.stringify({ message: text }))
     setMessages((p) => [...p, { id: uid(), ts: Date.now(), kind: 'user', text }])
     setInput('')
     streamIdRef.current = null
@@ -137,15 +188,16 @@ export function useAgent() {
     if (textareaRef.current) textareaRef.current.style.height = '44px'
   }, [input, wsStatus, agentStatus])
 
-  // ── Reset ───────────────────────────────────────────────────────────────────
   const handleReset = useCallback(() => {
-    wsRef.current?.send(JSON.stringify({ command: 'reset' }))
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ command: 'reset' }))
+    }
     setMessages([])
     streamIdRef.current = null
     setAgentStatus('idle')
   }, [])
 
-  // ── Load conversation ────────────────────────────────────────────────────────
   const loadConversation = useCallback((msgs: Msg[]) => {
     setMessages(msgs)
     setAgentStatus('idle')
