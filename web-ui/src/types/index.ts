@@ -20,3 +20,10 @@ export interface ConversationRecord {
   ts: number      // Date.now() at save time
   messages: Msg[]
 }
+
+export interface WsTelemetry {
+  lastConnectMs: number | null
+  reconnectAttempts: number
+  successfulConnects: number
+  lastConnectedAt: number | null
+}

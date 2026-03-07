@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
-import type { Msg, AgentStatus, WsStatus } from '@/src/types'
+import type { Msg, AgentStatus, WsStatus, WsTelemetry } from '@/src/types'
 
 const BASE_RECONNECT_MS = 600
 const MAX_RECONNECT_MS = 8_000
@@ -18,18 +18,30 @@ export function useAgent() {
   const [input, setInput] = useState('')
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
   const [agentStatus, setAgentStatus] = useState<AgentStatus>('idle')
+  const [wsTelemetry, setWsTelemetry] = useState<WsTelemetry>({
+    lastConnectMs: null,
+    reconnectAttempts: 0,
+    successfulConnects: 0,
+    lastConnectedAt: null,
+  })
 
   const wsRef = useRef<WebSocket | null>(null)
   const streamIdRef = useRef<string | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptsRef = useRef(0)
   const manualCloseRef = useRef(false)
+  const connectStartedAtRef = useRef<number>(0)
 
   const bottomRef = useRef<HTMLDivElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const wsUrl = useMemo(() => resolveWsUrl(), [])
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      ;(window as unknown as { __wsTelemetry?: WsTelemetry }).__wsTelemetry = wsTelemetry
+    }
+  }, [wsTelemetry])
 
   useEffect(() => {
     manualCloseRef.current = false
@@ -49,6 +61,7 @@ export function useAgent() {
       }
 
       reconnectAttemptsRef.current += 1
+      setWsTelemetry((prev) => ({ ...prev, reconnectAttempts: reconnectAttemptsRef.current }))
       const delay = jitteredDelay(reconnectAttemptsRef.current)
       reconnectTimerRef.current = setTimeout(connect, delay)
     }
@@ -56,13 +69,23 @@ export function useAgent() {
     function connect() {
       if (manualCloseRef.current) return
 
+      connectStartedAtRef.current = performance.now()
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       setWsStatus('connecting')
 
       ws.onopen = () => {
+        const elapsedMs = Math.round(performance.now() - connectStartedAtRef.current)
+        const retriesUsed = reconnectAttemptsRef.current
         reconnectAttemptsRef.current = 0
         setWsStatus('connected')
+        setWsTelemetry((prev) => ({
+          lastConnectMs: elapsedMs,
+          reconnectAttempts: retriesUsed,
+          successfulConnects: prev.successfulConnects + 1,
+          lastConnectedAt: Date.now(),
+        }))
+        console.info('[ws] connected', { elapsedMs, retriesUsed, url: wsUrl })
       }
 
       ws.onclose = () => {
@@ -71,11 +94,13 @@ export function useAgent() {
 
         if (manualCloseRef.current) {
           setWsStatus('disconnected')
+          console.warn('[ws] disconnected (manual close)', { url: wsUrl })
           return
         }
 
         if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
           setWsStatus('disconnected')
+          console.error('[ws] disconnected (max retries reached)', { retries: reconnectAttemptsRef.current, url: wsUrl })
           return
         }
 
@@ -225,6 +250,7 @@ export function useAgent() {
     setInput,
     wsStatus,
     agentStatus,
+    wsTelemetry,
     canSend,
     handleSend,
     handleReset,
@@ -234,3 +260,5 @@ export function useAgent() {
     messagesContainerRef,
   }
 }
+
+
