@@ -3,13 +3,13 @@ import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus } from '@/src/types'
 
-const BASE_RECONNECT_MS = 250
-const MAX_RECONNECT_MS = 3_000
+const BASE_RECONNECT_MS = 400
+const MAX_RECONNECT_MS = 5_000
 const MAX_RECONNECT_ATTEMPTS = 12
 
 function jitteredDelay(attempt: number): number {
   const exp = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * (2 ** Math.max(0, attempt - 1)))
-  const jitter = Math.floor(Math.random() * 120)
+  const jitter = Math.floor(Math.random() * 180)
   return exp + jitter
 }
 
@@ -64,7 +64,7 @@ export function useAgent() {
         if (ws.readyState === WebSocket.CONNECTING) {
           try { ws.close() } catch {}
         }
-      }, 1200)
+      }, 2200)
 
       ws.onopen = () => {
         clearTimeout(openTimeout)
@@ -75,14 +75,24 @@ export function useAgent() {
       ws.onclose = () => {
         clearTimeout(openTimeout)
         wsRef.current = null
-        setWsStatus('disconnected')
         clearReconnectTimer()
+
+        if (manualCloseRef.current) {
+          setWsStatus('disconnected')
+          return
+        }
+
+        if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+          setWsStatus('disconnected')
+          return
+        }
+
+        setWsStatus('connecting')
         scheduleReconnect(connect)
       }
 
       ws.onerror = () => {
         clearTimeout(openTimeout)
-        setWsStatus('disconnected')
       }
 
       ws.onmessage = (event: MessageEvent) => {
@@ -232,9 +242,4 @@ export function useAgent() {
     messagesContainerRef,
   }
 }
-
-
-
-
-
 
