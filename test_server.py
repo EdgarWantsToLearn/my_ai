@@ -39,7 +39,7 @@ def _make_client():
 
 
 def test_ws_done_flow():
-    with patch.object(server, "CodingAgent", FakeAgent):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"message":"hello"}')
             frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
@@ -50,7 +50,7 @@ def test_ws_done_flow():
 
 
 def test_ws_needs_input_then_continue():
-    with patch.object(server, "CodingAgent", FakeAgent):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"message":"need"}')
             first = ws.receive_json()
@@ -62,7 +62,7 @@ def test_ws_needs_input_then_continue():
 
 
 def test_ws_reset_and_stats_commands():
-    with patch.object(server, "CodingAgent", FakeAgent):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"command":"reset"}')
             reset_frame = ws.receive_json()

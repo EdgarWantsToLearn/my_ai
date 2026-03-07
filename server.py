@@ -1,5 +1,5 @@
-"""
-server.py — FastAPI WebSocket gateway for CodingAgent.
+﻿"""
+server.py â€” FastAPI WebSocket gateway for CodingAgent.
 
 Start with:
     uvicorn server:app --reload
@@ -7,19 +7,19 @@ Start with:
 Each WebSocket connection (/ws) gets its own dedicated CodingAgent instance.
 Messages are exchanged as JSON.
 
-  Client → Server
-  ─────────────────────────────────────────────────────────────────────────────
-    {"message": "your task or reply here"}   — start a task or reply to needs_input
-    {"command": "reset"}                     — clear agent history and active plan
-    {"command": "stats"}                     — request memory statistics
+  Client â†’ Server
+  â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    {"message": "your task or reply here"}   â€” start a task or reply to needs_input
+    {"command": "reset"}                     â€” clear agent history and active plan
+    {"command": "stats"}                     â€” request memory statistics
 
-  Server → Client  (streamed during execution)
-  ─────────────────────────────────────────────────────────────────────────────
+  Server â†’ Client  (streamed during execution)
+  â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     {"type": "text",        "content": "..."}
-        Text delta from the model — arrives token by token while the API streams.
+        Text delta from the model â€” arrives token by token while the API streams.
 
     {"type": "tool",        "name": "read_file", "success": true, "content": "..."}
-        Tool execution result.  Extra keys (output/content/error/…) are included
+        Tool execution result.  Extra keys (output/content/error/â€¦) are included
         only when present in the tool's return dict.
 
     {"type": "needs_input", "question": "..."}
@@ -51,9 +51,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from agent.core import CodingAgent
-from config import CORS_ALLOWED_ORIGINS, SERVER_HOST, SERVER_PORT, SERVER_RELOAD, WS_SHARED_TOKEN
-
-# ── App setup ──────────────────────────────────────────────────────────────────
+from config import ALLOW_MISSING_ORIGIN, CORS_ALLOWED_ORIGINS, SERVER_HOST, SERVER_PORT, SERVER_RELOAD, WS_SHARED_TOKEN
+# â”€â”€ App setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 app = FastAPI(title="AI Agent WebSocket API", version="1.0.0")
 
@@ -73,18 +72,18 @@ logger = logging.getLogger("ai_agent.server")
 
 def _is_origin_allowed(origin: str | None) -> bool:
     if origin is None:
-        return True
+        return ALLOW_MISSING_ORIGIN
     return origin in CORS_ALLOWED_ORIGINS
 
 
-# ── Health check ───────────────────────────────────────────────────────────────
+# â”€â”€ Health check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok"}
 
 
-# ── WebSocket endpoint ─────────────────────────────────────────────────────────
+# â”€â”€ WebSocket endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -116,13 +115,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             raw = await websocket.receive_text()
             message_started = time.perf_counter()
 
-            # ── Parse incoming frame ───────────────────────────────────────────
+            # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             try:
                 frame = json.loads(raw)
             except json.JSONDecodeError:
                 frame = {"message": raw}
 
-            # ── Handle commands ────────────────────────────────────────────────
+            # â”€â”€ Handle commands â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             command = frame.get("command")
 
             if command == "reset":
@@ -140,7 +139,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 await websocket.send_text(json.dumps({"type": "stats", "data": stats}))
                 continue
 
-            # ── Handle user message ────────────────────────────────────────────
+            # â”€â”€ Handle user message â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             user_text: str = frame.get("message", "").strip()
             if not user_text:
                 continue
@@ -149,7 +148,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # agent's event-loop coroutines) from async websocket.send_text() calls.
             queue: asyncio.Queue = asyncio.Queue()
 
-            # ── Streaming callbacks (sync; always invoked from the event loop) ─
+            # â”€â”€ Streaming callbacks (sync; always invoked from the event loop) â”€
 
             def on_text_chunk(delta: str) -> None:
                 """Forward each streamed text delta to the client immediately."""
@@ -172,7 +171,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 logger.info("ws_tool_result name=%s success=%s", name, msg["success"])
                 queue.put_nowait(msg)
 
-            # ── Agent coroutine ────────────────────────────────────────────────
+            # â”€â”€ Agent coroutine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
             async def run_agent() -> None:
                 nonlocal needs_input
@@ -207,7 +206,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             "response": outcome.response,
                             "message": (
                                 "The agent exhausted its autonomous step budget. "
-                                "History has been cleared — you may start a new task."
+                                "History has been cleared â€” you may start a new task."
                             ),
                         })
 
@@ -217,7 +216,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         queue.put_nowait({
                             "type": "done",
                             "reason": outcome.reason,
-                            # was_streamed=True → text was already sent chunk-by-chunk;
+                            # was_streamed=True â†’ text was already sent chunk-by-chunk;
                             # send an empty string so the client does not re-render it.
                             "response": outcome.response if not outcome.was_streamed else "",
                         })
@@ -234,7 +233,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     # Always signal the drainer so it can exit cleanly.
                     queue.put_nowait(_STOP)
 
-            # ── Queue drainer coroutine ────────────────────────────────────────
+            # â”€â”€ Queue drainer coroutine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
             async def drain() -> None:
                 while True:
@@ -268,7 +267,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             pass
 
 
-# ── Entry point ────────────────────────────────────────────────────────────────
+# â”€â”€ Entry point â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 if __name__ == "__main__":
     import uvicorn
