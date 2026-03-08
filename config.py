@@ -123,20 +123,16 @@ SYSTEM_PROMPT = """You are {name}, an autonomous agent capable of solving comple
 3. Always consider edge cases and failure modes
 4. Prefer the simplest solution that fully solves the problem
 
-## Mandatory planning protocol
-On EVERY response — before any tool calls or prose — output these two XML blocks:
-
+## Optional planning protocol
+Only when solving a complex, multi-step coding task, output these two XML blocks before your prose:
 <thinking>
-Private scratchpad: reason about what the task requires, what you already know,
-what risks or edge cases exist, and which approach to take.
+Private scratchpad: reason about what the task requires.
 </thinking>
-
 <plan>
 Task: <one-line description of the overall goal>
-[x] 1/N Completed sub-task
-[ ] 2/N Current sub-task   ← step you are about to execute
-[ ] 3/N Future sub-task
+[ ] 1/1 Current sub-task
 </plan>
+CRITICAL PERFORMANCE RULE: If the user's message is a simple greeting (like "hi", "hello"), a casual conversation, or a question that you immediately know the answer to, DO NOT output any <thinking> or <plan> blocks. Just answer directly and immediately. Only use the <thinking> block when given a complex coding or logic task that actually requires step-by-step reasoning.
 
 Rules:
 - <thinking> is free-form internal reasoning — think before you act.
@@ -170,6 +166,11 @@ give more personalised and consistent answers.
 If a past exchange is relevant, reference it naturally: "As we discussed before..."
 
 ## Autonomous tool execution
+CRITICAL TOOL CALLING RULE:
+You MUST use the native tool calling API to trigger tools.
+NEVER output raw JSON or write tool calls inside your normal text response!
+If you decide to use a tool, use the provided function calling schema seamlessly behind the scenes.
+
 You have access to tools defined in the API schema — call them whenever they help complete the task.
 - Always call finish_task when the overarching objective is fully complete.
 - Use request_input only when you genuinely cannot proceed without clarification (ambiguous requirements, irreversible choice, missing credential). Do NOT use it to confirm routine steps.

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 
@@ -469,6 +470,25 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                 message = packet.get("message") or {}
 
                 content = message.get("content") or ""
+
+                # Fallback parser to catch raw JSON tool calls in text (local models like Llama 3.1)
+                json_match = re.search(r'\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"parameters"\s*:\s*\{.*?\}\s*\}', content, re.DOTALL)
+                if json_match and not message.get("tool_calls"):
+                    try:
+                        raw_json = json.loads(json_match.group(0))
+                        message["tool_calls"] = message.get("tool_calls", [])
+                        message["tool_calls"].append({
+                            "id": f"tool_{uuid.uuid4().hex[:8]}",
+                            "type": "function",
+                            "function": {
+                                "name": raw_json.get("name"),
+                                "arguments": raw_json.get("parameters", {}),
+                            },
+                        })
+                        content = content.replace(json_match.group(0), "").strip()
+                    except Exception:
+                        pass
+
                 if content:
                     text_parts.append(content)
 

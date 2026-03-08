@@ -17,6 +17,12 @@ export function resolveWsUrl(): string {
           parsed.hostname = window.location.hostname
           return parsed.toString()
         }
+        // Env is a LAN IP but page is loopback (desktop browser at localhost)
+        const pageIsLoopback = !pageIsRemote
+        if (!isLoopback && pageIsLoopback) {
+          parsed.hostname = window.location.hostname
+          return parsed.toString()
+        }
       } catch {
         // Keep raw env value if it's not a valid absolute URL.
       }

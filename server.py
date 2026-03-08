@@ -138,10 +138,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     logger.info("ws_connected origin=%s", origin)
     agent = CodingAgent()
     needs_input: bool = False   # True while agent is paused via request_input
+    _pending: list[str] = []    # Messages buffered during agent execution
 
     try:
         while True:
-            raw = await websocket.receive_text()
+            raw = _pending.pop(0) if _pending else await websocket.receive_text()
 
             # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             try:
@@ -270,40 +271,47 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         break
                     await websocket.send_text(json.dumps(item, ensure_ascii=False))
 
-            # ── Run agent+drain, racing against an interrupt command ────────────────────
-            # The interrupt listener receives WS frames concurrently; if the
-            # client sends {"command":"interrupt"} the agent task is cancelled.
-
-            async def interrupt_listener() -> None:
-                while True:
-                    raw2 = await websocket.receive_text()
-                    try:
-                        f2 = json.loads(raw2)
-                    except json.JSONDecodeError:
-                        continue
-                    if f2.get("command") == "interrupt":
-                        return
+            # ── Run agent+drain, polling for interrupt without a concurrent reader ────
+            # A single WebSocket reader is polled every 50 ms so we never have two
+            # coroutines competing for websocket.receive_text() at the same time.
+            # Any non-interrupt messages received while the agent runs are saved in
+            # _pending and re-processed on the next iteration of the outer while-loop.
 
             async def run_agent_and_drain() -> None:
                 await asyncio.gather(run_agent(), drain())
 
             message_started = time.perf_counter()
             agent_task = asyncio.create_task(run_agent_and_drain())
-            interrupt_task = asyncio.create_task(interrupt_listener())
+            interrupted = False
 
-            done_set, _ = await asyncio.wait(
-                {agent_task, interrupt_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            interrupted = interrupt_task in done_set and not agent_task.done()
-
-            # Cancel whichever task is still running.
-            for t in (agent_task, interrupt_task):
-                if not t.done():
-                    t.cancel()
+            try:
+                while not agent_task.done():
                     try:
-                        await t
+                        raw2 = await asyncio.wait_for(
+                            asyncio.shield(websocket.receive_text()), timeout=0.05
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+                    try:
+                        f2 = json.loads(raw2)
+                    except json.JSONDecodeError:
+                        _pending.append(raw2)
+                        continue
+                    if f2.get("command") == "interrupt":
+                        agent_task.cancel()
+                        try:
+                            await agent_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        interrupted = True
+                        break
+                    else:
+                        _pending.append(raw2)
+            finally:
+                if not agent_task.done():
+                    agent_task.cancel()
+                    try:
+                        await agent_task
                     except (asyncio.CancelledError, Exception):
                         pass
 
