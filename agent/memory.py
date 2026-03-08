@@ -132,11 +132,14 @@ class Memory:
         if count == 0:
             return []
         fetch = min(20, count)
-        results = self.conversations.query(
-            query_texts=[query],
-            n_results=fetch,
-            include=["documents", "distances", "metadatas"],
-        )
+        try:
+            results = self.conversations.query(
+                query_texts=[query],
+                n_results=fetch,
+                include=["documents", "distances", "metadatas"],
+            )
+        except Exception:
+            return []
         if not results["documents"]:
             return []
         return _rerank_by_recency(
@@ -202,11 +205,14 @@ class Memory:
         if count == 0:
             return []
         fetch = min(20, count)
-        results = self.knowledge.query(
-            query_texts=[query],
-            n_results=fetch,
-            include=["documents", "distances", "metadatas"],
-        )
+        try:
+            results = self.knowledge.query(
+                query_texts=[query],
+                n_results=fetch,
+                include=["documents", "distances", "metadatas"],
+            )
+        except Exception:
+            return []
         if not results["documents"]:
             return []
         # Lower recency weight: knowledge chunks often have no timestamp.
@@ -246,11 +252,14 @@ class Memory:
         if count == 0:
             return []
         fetch = min(20, count)
-        results = self.corrections.query(
-            query_texts=[query],
-            n_results=fetch,
-            include=["documents", "distances", "metadatas"],
-        )
+        try:
+            results = self.corrections.query(
+                query_texts=[query],
+                n_results=fetch,
+                include=["documents", "distances", "metadatas"],
+            )
+        except Exception:
+            return []
         if not results["documents"]:
             return []
         # High recency weight: the latest correction is the most authoritative.

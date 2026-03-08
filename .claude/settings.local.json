@@ -42,7 +42,10 @@
       "Bash(head:*)",
       "Bash(cd \"/c/Users/Edgar Rajau/OneDrive/Bureau/Bureau/claude/code/my_ai/web-ui\" && npx tsc --noEmit 2>&1)",
       "Bash(echo Exit: $?:*)",
-      "Bash(python3:*)"
+      "Bash(python3:*)",
+      "Bash(curl:*)",
+      "Bash(grep :8000:*)",
+      "Bash(cd C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai:*)"
     ]
   }
 }

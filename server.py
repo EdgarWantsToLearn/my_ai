@@ -46,6 +46,7 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -57,6 +58,8 @@ from config import (
     APP_ENV,
     CORS_ALLOWED_ORIGINS,
     DEV_TRUST_ALL_ORIGINS,
+    MODEL_FAST,
+    OLLAMA_BASE_URL,
     SERVER_HOST,
     SERVER_PORT,
     SERVER_RELOAD,
@@ -64,7 +67,57 @@ from config import (
 )
 # â”€â”€ App setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-app = FastAPI(title="AI Agent WebSocket API", version="1.0.0")
+
+# ── Startup warmup helpers ─────────────────────────────────────────────────────
+
+def _warm_memory() -> None:
+    from agent.core import _get_shared_memory
+    try:
+        m = _get_shared_memory()
+        m.conversations.query(query_texts=["warmup"], n_results=1, include=[])
+    except Exception:
+        pass
+
+
+def _warm_tiktoken() -> None:
+    try:
+        import tiktoken
+        tiktoken.get_encoding("cl100k_base")
+    except Exception:
+        pass
+
+
+async def _warm_ollama() -> None:
+    from agent.core import _get_http_client
+    try:
+        client = _get_http_client()
+        await client.post(
+            f"{OLLAMA_BASE_URL}/api/chat",
+            json={
+                "model": MODEL_FAST,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+                "keep_alive": "20m",
+                "options": {"num_predict": 1},
+            },
+            timeout=30,
+        )
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await asyncio.to_thread(_warm_memory)
+    await asyncio.to_thread(_warm_tiktoken)
+    await _warm_ollama()
+    logger.info("startup warmup complete")
+    yield
+    from agent.core import close_http_client
+    await close_http_client()
+
+
+app = FastAPI(title="AI Agent WebSocket API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -136,7 +189,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     await websocket.accept()
     logger.info("ws_connected origin=%s", origin)
-    agent = CodingAgent()
+    agent = await asyncio.to_thread(CodingAgent)
     needs_input: bool = False   # True while agent is paused via request_input
     _pending: list[str] = []    # Non-interrupt frames buffered during agent run
 

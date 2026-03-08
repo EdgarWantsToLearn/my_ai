@@ -74,6 +74,37 @@ class TaskOutcome:
     was_streamed: bool = field(default=False)
 
 
+_http_client: httpx.AsyncClient | None = None
+_shared_memory: "Memory | None" = None
+_shared_memory_lock = __import__("threading").Lock()
+
+
+def _get_shared_memory() -> "Memory":
+    global _shared_memory
+    if _shared_memory is None:
+        with _shared_memory_lock:
+            if _shared_memory is None:
+                _shared_memory = Memory()
+    return _shared_memory
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=120.0, write=30.0, pool=None),
+            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+        )
+    return _http_client
+
+
+async def close_http_client() -> None:
+    global _http_client
+    if _http_client and not _http_client.is_closed:
+        await _http_client.aclose()
+        _http_client = None
+
+
 class OllamaClient:
     def __init__(self, base_url: str):
         normalized = base_url.rstrip("/")
@@ -101,7 +132,7 @@ class CodingAgent:
         self.client = OllamaClient(OLLAMA_BASE_URL)
         self.history = []
         self.name = AI_NAME
-        self.memory = Memory()
+        self.memory = _get_shared_memory()
         load_plan()
         self._last_user_message = ""
         self._last_ai_response = ""
@@ -420,94 +451,94 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         tool_calls: list[ToolUseBlock] = []
 
         endpoint = f"{client.base_url}/api/chat"
-        async with httpx.AsyncClient(timeout=120) as http_client:
-            if on_text_chunk is not None:
-                async with http_client.stream("POST", endpoint, json=payload) as response:
-                    if response.status_code >= 400:
-                        body = await response.aread()
-                        raise httpx.HTTPStatusError(
-                            f"Ollama request failed ({response.status_code}) at {endpoint}: {body.decode(errors='replace')}",
-                            request=response.request,
-                            response=response,
-                        )
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        packet = json.loads(line)
-                        message = packet.get("message") or {}
-
-                        delta = message.get("content") or ""
-                        if delta:
-                            text_parts.append(delta)
-                            on_text_chunk(delta)
-
-                        for tc in message.get("tool_calls") or []:
-                            fn = tc.get("function") or {}
-                            args = fn.get("arguments") or {}
-                            if isinstance(args, str):
-                                try:
-                                    args = json.loads(args)
-                                except Exception:
-                                    args = {}
-                            tool_calls.append(
-                                ToolUseBlock(
-                                    type="tool_use",
-                                    id=tc.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
-                                    name=fn.get("name", ""),
-                                    input=args if isinstance(args, dict) else {},
-                                )
-                            )
-            else:
-                response = await http_client.post(endpoint, json=payload)
+        http_client = _get_http_client()
+        if on_text_chunk is not None:
+            async with http_client.stream("POST", endpoint, json=payload) as response:
                 if response.status_code >= 400:
+                    body = await response.aread()
                     raise httpx.HTTPStatusError(
-                        f"Ollama request failed ({response.status_code}) at {endpoint}: {response.text}",
+                        f"Ollama request failed ({response.status_code}) at {endpoint}: {body.decode(errors='replace')}",
                         request=response.request,
                         response=response,
                     )
-                packet = response.json()
-                message = packet.get("message") or {}
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    packet = json.loads(line)
+                    message = packet.get("message") or {}
 
-                content = message.get("content") or ""
+                    delta = message.get("content") or ""
+                    if delta:
+                        text_parts.append(delta)
+                        on_text_chunk(delta)
 
-                # Fallback parser to catch raw JSON tool calls in text (local models like Llama 3.1)
-                json_match = re.search(r'\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"parameters"\s*:\s*\{.*?\}\s*\}', content, re.DOTALL)
-                if json_match and not message.get("tool_calls"):
-                    try:
-                        raw_json = json.loads(json_match.group(0))
-                        message["tool_calls"] = message.get("tool_calls", [])
-                        message["tool_calls"].append({
-                            "id": f"tool_{uuid.uuid4().hex[:8]}",
-                            "type": "function",
-                            "function": {
-                                "name": raw_json.get("name"),
-                                "arguments": raw_json.get("parameters", {}),
-                            },
-                        })
-                        content = content.replace(json_match.group(0), "").strip()
-                    except Exception:
-                        pass
-
-                if content:
-                    text_parts.append(content)
-
-                for tc in message.get("tool_calls") or []:
-                    fn = tc.get("function") or {}
-                    args = fn.get("arguments") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except Exception:
-                            args = {}
-                    tool_calls.append(
-                        ToolUseBlock(
-                            type="tool_use",
-                            id=tc.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
-                            name=fn.get("name", ""),
-                            input=args if isinstance(args, dict) else {},
+                    for tc in message.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        args = fn.get("arguments") or {}
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {}
+                        tool_calls.append(
+                            ToolUseBlock(
+                                type="tool_use",
+                                id=tc.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                                name=fn.get("name", ""),
+                                input=args if isinstance(args, dict) else {},
+                            )
                         )
+        else:
+            response = await http_client.post(endpoint, json=payload)
+            if response.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"Ollama request failed ({response.status_code}) at {endpoint}: {response.text}",
+                    request=response.request,
+                    response=response,
+                )
+            packet = response.json()
+            message = packet.get("message") or {}
+
+            content = message.get("content") or ""
+
+            # Fallback parser to catch raw JSON tool calls in text (local models like Llama 3.1)
+            json_match = re.search(r'\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"parameters"\s*:\s*\{.*?\}\s*\}', content, re.DOTALL)
+            if json_match and not message.get("tool_calls"):
+                try:
+                    raw_json = json.loads(json_match.group(0))
+                    message["tool_calls"] = message.get("tool_calls", [])
+                    message["tool_calls"].append({
+                        "id": f"tool_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": raw_json.get("name"),
+                            "arguments": raw_json.get("parameters", {}),
+                        },
+                    })
+                    content = content.replace(json_match.group(0), "").strip()
+                except Exception:
+                    pass
+
+            if content:
+                text_parts.append(content)
+
+            for tc in message.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                args = fn.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {}
+                tool_calls.append(
+                    ToolUseBlock(
+                        type="tool_use",
+                        id=tc.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                        name=fn.get("name", ""),
+                        input=args if isinstance(args, dict) else {},
                     )
+                )
 
         blocks: list = []
         text = "".join(text_parts).strip()

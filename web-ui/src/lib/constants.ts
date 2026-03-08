@@ -5,42 +5,13 @@ import type { ToolIcon } from '@/src/types'
 
 export function resolveWsUrl(): string {
   const fromEnv = process.env.NEXT_PUBLIC_WS_URL?.trim()
-  if (fromEnv) {
-    if (typeof window !== 'undefined') {
-      try {
-        const parsed = new URL(fromEnv)
-        const envHost = parsed.hostname.toLowerCase()
-        const isLoopback = envHost === '127.0.0.1' || envHost === 'localhost'
-        const pageHost = window.location.hostname.toLowerCase()
-        const pageIsRemote = pageHost !== '127.0.0.1' && pageHost !== 'localhost'
-        if (isLoopback && pageIsRemote) {
-          parsed.hostname = window.location.hostname
-          return parsed.toString()
-        }
-        // Env is a LAN IP but page is loopback (desktop browser at localhost)
-        const pageIsLoopback = !pageIsRemote
-        if (!isLoopback && pageIsLoopback) {
-          parsed.hostname = window.location.hostname
-          return parsed.toString()
-        }
-      } catch {
-        // Keep raw env value if it's not a valid absolute URL.
-      }
-    }
-    return fromEnv
-  }
+  if (fromEnv) return fromEnv   // explicit override (e.g. direct backend access)
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const { hostname, host, port } = window.location
-
-    // Common local-dev setup: Next on :3000 and backend WS on :8000.
-    if (port === '3000') return `${protocol}//${hostname}:8000/ws`
-
-    return `${protocol}//${host}/ws`
+    return `${protocol}//${window.location.host}/ws`   // same host:port as Next.js
   }
-
-  return 'ws://127.0.0.1:8000/ws'
+  return 'ws://127.0.0.1:3000/ws'
 }
 
 export const TOOL_META: Record<string, { label: string; Icon: ToolIcon; accent: string }> = {

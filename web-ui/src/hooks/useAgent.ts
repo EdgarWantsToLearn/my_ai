@@ -3,7 +3,7 @@ import { resolveWsUrl } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus, WsTelemetry } from '@/src/types'
 
-const BASE_RECONNECT_MS = 600
+const BASE_RECONNECT_MS = 200
 const MAX_RECONNECT_MS = 8_000
 const MAX_RECONNECT_ATTEMPTS = 12
 
