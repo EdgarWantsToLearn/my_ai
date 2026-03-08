@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUp, RefreshCw, MessageSquare, PanelLeft, PanelLeftClose, Menu } from 'lucide-react'
+import { ArrowUp, RefreshCw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square } from 'lucide-react'
 import { SPRING } from '@/src/lib/constants'
 import { useAgent } from '@/src/hooks/useAgent'
 import { useConversations } from '@/src/hooks/useConversations'
@@ -83,7 +83,7 @@ export default function ChatPage() {
   const {
     messages, input, setInput,
     wsStatus, agentStatus, wsTelemetry, canSend,
-    handleSend, handleReset, loadConversation,
+    handleSend, handleInterrupt, handleReset, loadConversation,
     textareaRef, bottomRef, messagesContainerRef,
   } = useAgent()
 
@@ -425,24 +425,48 @@ export default function ChatPage() {
 
               {/* Bottom toolbar */}
               <div className="flex items-center justify-end px-3 pb-3">
-                <motion.button
-                  onClick={handleSend}
-                  disabled={!canSend}
-                  whileHover={canSend ? { scale: 1.08 } : {}}
-                  whileTap={canSend ? { scale: 0.92 } : {}}
-                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200 ${
-                    canSend
-                      ? 'bg-primary cursor-pointer'
-                      : 'bg-white/[0.06] cursor-not-allowed'
-                  }`}
-                  style={{ boxShadow: canSend ? 'var(--shadow-send)' : 'none' }}
-                >
-                  <ArrowUp
-                    size={15}
-                    strokeWidth={2.5}
-                    className={canSend ? 'text-white' : 'text-hint'}
-                  />
-                </motion.button>
+                <AnimatePresence mode="wait" initial={false}>
+                  {(agentStatus === 'thinking' || agentStatus === 'streaming') && messages.length > 0 ? (
+                    <motion.button
+                      key="stop"
+                      onClick={handleInterrupt}
+                      initial={{ scale: 0.7, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0.7, opacity: 0 }}
+                      transition={{ duration: 0.12 }}
+                      whileHover={{ scale: 1.08 }}
+                      whileTap={{ scale: 0.92 }}
+                      title="Stop"
+                      className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors duration-200 bg-white/[0.08] border border-white/[0.14] hover:bg-red-500/20 hover:border-red-500/30"
+                    >
+                      <Square size={11} className="text-muted fill-current" />
+                    </motion.button>
+                  ) : (
+                    <motion.button
+                      key="send"
+                      onClick={handleSend}
+                      disabled={!canSend}
+                      initial={{ scale: 0.7, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0.7, opacity: 0 }}
+                      transition={{ duration: 0.12 }}
+                      whileHover={canSend ? { scale: 1.08 } : {}}
+                      whileTap={canSend ? { scale: 0.92 } : {}}
+                      className={`w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200 ${
+                        canSend
+                          ? 'bg-primary cursor-pointer'
+                          : 'bg-white/[0.06] cursor-not-allowed'
+                      }`}
+                      style={{ boxShadow: canSend ? 'var(--shadow-send)' : 'none' }}
+                    >
+                      <ArrowUp
+                        size={15}
+                        strokeWidth={2.5}
+                        className={canSend ? 'text-white' : 'text-hint'}
+                      />
+                    </motion.button>
+                  )}
+                </AnimatePresence>
               </div>
             </div>
 

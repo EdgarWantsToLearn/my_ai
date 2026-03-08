@@ -142,7 +142,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     try:
         while True:
             raw = await websocket.receive_text()
-            message_started = time.perf_counter()
 
             # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             try:
@@ -271,11 +270,52 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         break
                     await websocket.send_text(json.dumps(item, ensure_ascii=False))
 
-            # Run agent and drainer concurrently.
-            # asyncio.gather() suspends here until both finish; text chunks and
-            # tool results are forwarded to the client in real-time at every
-            # cooperative yield point inside the agent coroutines.
-            await asyncio.gather(run_agent(), drain())
+            # ── Run agent+drain, racing against an interrupt command ────────────────────
+            # The interrupt listener receives WS frames concurrently; if the
+            # client sends {"command":"interrupt"} the agent task is cancelled.
+
+            async def interrupt_listener() -> None:
+                while True:
+                    raw2 = await websocket.receive_text()
+                    try:
+                        f2 = json.loads(raw2)
+                    except json.JSONDecodeError:
+                        continue
+                    if f2.get("command") == "interrupt":
+                        return
+
+            async def run_agent_and_drain() -> None:
+                await asyncio.gather(run_agent(), drain())
+
+            message_started = time.perf_counter()
+            agent_task = asyncio.create_task(run_agent_and_drain())
+            interrupt_task = asyncio.create_task(interrupt_listener())
+
+            done_set, _ = await asyncio.wait(
+                {agent_task, interrupt_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            interrupted = interrupt_task in done_set and not agent_task.done()
+
+            # Cancel whichever task is still running.
+            for t in (agent_task, interrupt_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+            if interrupted:
+                needs_input = False
+                try:
+                    await websocket.send_text(
+                        json.dumps({"type": "done", "reason": "interrupted", "response": ""})
+                    )
+                except Exception:
+                    pass
+
             logger.info(
                 "ws_message_done elapsed_ms=%.1f needs_input=%s",
                 (time.perf_counter() - message_started) * 1000.0,

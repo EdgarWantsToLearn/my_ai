@@ -222,6 +222,13 @@ export function useAgent() {
     if (textareaRef.current) textareaRef.current.style.height = '44px'
   }, [input, wsStatus, agentStatus])
 
+  const handleInterrupt = useCallback(() => {
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ command: 'interrupt' }))
+    }
+  }, [])
+
   const handleReset = useCallback(() => {
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -253,6 +260,7 @@ export function useAgent() {
     wsTelemetry,
     canSend,
     handleSend,
+    handleInterrupt,
     handleReset,
     loadConversation,
     textareaRef,
