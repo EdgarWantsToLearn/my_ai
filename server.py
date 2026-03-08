@@ -138,11 +138,30 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     logger.info("ws_connected origin=%s", origin)
     agent = CodingAgent()
     needs_input: bool = False   # True while agent is paused via request_input
-    _pending: list[str] = []    # Messages buffered during agent execution
+    _pending: list[str] = []    # Non-interrupt frames buffered during agent run
+
+    # ── Single WebSocket reader ───────────────────────────────────────────────
+    # One coroutine owns websocket.receive_text() for the lifetime of the
+    # connection.  Everything else reads from ws_recv (an asyncio.Queue), so
+    # cancelling a queue.get() is always safe and never races on the socket.
+    ws_recv: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def ws_reader() -> None:
+        try:
+            while True:
+                ws_recv.put_nowait(await websocket.receive_text())
+        except WebSocketDisconnect:
+            ws_recv.put_nowait(None)   # sentinel: connection closed
+        except Exception:
+            ws_recv.put_nowait(None)
+
+    reader_task = asyncio.create_task(ws_reader())
 
     try:
         while True:
-            raw = _pending.pop(0) if _pending else await websocket.receive_text()
+            raw = _pending.pop(0) if _pending else await ws_recv.get()
+            if raw is None:
+                break   # client disconnected (sentinel from ws_reader)
 
             # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             try:
@@ -271,11 +290,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         break
                     await websocket.send_text(json.dumps(item, ensure_ascii=False))
 
-            # ── Run agent+drain, polling for interrupt without a concurrent reader ────
-            # A single WebSocket reader is polled every 50 ms so we never have two
-            # coroutines competing for websocket.receive_text() at the same time.
-            # Any non-interrupt messages received while the agent runs are saved in
-            # _pending and re-processed on the next iteration of the outer while-loop.
+            # ── Run agent+drain; poll ws_recv for interrupt commands ────────────────
+            # ws_reader (above) is the sole consumer of the socket.  Here we only
+            # touch the asyncio.Queue, so cancelling a wait_for(ws_recv.get()) is
+            # always safe.  Non-interrupt frames go into _pending for the next turn.
 
             async def run_agent_and_drain() -> None:
                 await asyncio.gather(run_agent(), drain())
@@ -287,11 +305,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             try:
                 while not agent_task.done():
                     try:
-                        raw2 = await asyncio.wait_for(
-                            asyncio.shield(websocket.receive_text()), timeout=0.05
-                        )
+                        # Safe to cancel: only touches the queue, not the socket.
+                        raw2 = await asyncio.wait_for(ws_recv.get(), timeout=0.05)
                     except asyncio.TimeoutError:
                         continue
+                    if raw2 is None:
+                        # Client disconnected while agent was running.
+                        agent_task.cancel()
+                        try:
+                            await agent_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        raise WebSocketDisconnect()
                     try:
                         f2 = json.loads(raw2)
                     except json.JSONDecodeError:
@@ -331,7 +356,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             )
 
     except WebSocketDisconnect:
-        # Client closed the connection - nothing to do.
         logger.info("ws_disconnected")
 
     except Exception as exc:
@@ -341,6 +365,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 json.dumps({"type": "error", "reason": "fatal", "message": str(exc)})
             )
         except Exception:
+            pass
+
+    finally:
+        # Always clean up the reader task regardless of how we exited.
+        reader_task.cancel()
+        try:
+            await reader_task
+        except (asyncio.CancelledError, Exception):
             pass
 
 
