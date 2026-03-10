@@ -7,7 +7,7 @@ echo.
 
 REM Start the uvicorn backend in a new terminal window
 echo [1/2] Starting backend (uvicorn server:app)...
-start "AI Backend" cmd /k "title AI Backend && uvicorn server:app --host 0.0.0.0 --port 8000 --reload"
+start "AI Backend" cmd /k "title AI Backend && uvicorn server:app --host 0.0.0.0 --port 8001 --reload"
 
 REM Brief pause so the backend gets a head start
 timeout /t 2 /nobreak >nul
@@ -18,7 +18,7 @@ start "AI Frontend" cmd /k "title AI Frontend && cd web-ui && npm run dev"
 
 echo.
 echo Both servers are starting in their own windows.
-echo   Backend:  http://localhost:8000
+echo   Backend:  http://localhost:8001
 echo   Frontend: http://localhost:3000
 echo.
 echo Press any key to close this window...

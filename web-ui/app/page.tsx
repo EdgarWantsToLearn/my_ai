@@ -128,6 +128,11 @@ export default function ChatPage() {
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`
   }, [input, textareaRef])
+
+  // Auto-scroll to the latest message whenever messages change.
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages, bottomRef])
   const showCenteredComposer = messages.length === 0
   const mobileTopInset = 'env(safe-area-inset-top)'
   const mobileBottomInset = 'env(safe-area-inset-bottom)'
@@ -152,7 +157,13 @@ export default function ChatPage() {
         conversations={conversations}
         activeId={activeConvId}
         onSelect={handleSelectConv}
-        onDelete={deleteConversation}
+        onDelete={(id) => {
+          deleteConversation(id)
+          if (activeConvId === id) {
+            setActiveConvId(null)
+            handleReset()
+          }
+        }}
         onNew={handleNew}
       />
 

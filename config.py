@@ -63,7 +63,7 @@ AUTO_RUN_DANGEROUS_TOOLS = _env_bool("AUTO_RUN_DANGEROUS_TOOLS", False)
 
 # Server runtime security defaults.
 SERVER_HOST = os.getenv("SERVER_HOST", "0.0.0.0" if APP_ENV != "prod" else "127.0.0.1")
-SERVER_PORT = int(os.getenv("SERVER_PORT", "8000"))
+SERVER_PORT = int(os.getenv("SERVER_PORT", "8001"))
 SERVER_RELOAD = _env_bool("SERVER_RELOAD", APP_ENV != "prod")
 DEV_TRUST_ALL_ORIGINS = _env_bool("DEV_TRUST_ALL_ORIGINS", APP_ENV != "prod")
 

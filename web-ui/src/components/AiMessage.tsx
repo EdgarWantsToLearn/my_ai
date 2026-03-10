@@ -23,9 +23,19 @@ function AvatarMark() {
 export function AiMessage({ msg }: { msg: AiMsg }) {
   const plan = msg.streaming ? null : extractPlan(msg.text)
   const displayText = getDisplayText(msg.text, msg.streaming)
-  const isEmpty = !displayText && !plan
+
+  // When all content is inside <thinking> tags and there is no plan,
+  // fall back to showing the thinking content rather than returning null.
+  const thinkingFallback =
+    !displayText && !plan && !msg.streaming
+      ? (msg.text.match(/<thinking>([\s\S]*?)<\/thinking>/)?.[1]?.trim() ?? '')
+      : ''
+
+  const isEmpty = !displayText && !plan && !thinkingFallback
 
   if (isEmpty && !msg.streaming) return null
+
+  const bodyText = displayText || thinkingFallback
 
   return (
     <motion.div
@@ -43,8 +53,8 @@ export function AiMessage({ msg }: { msg: AiMsg }) {
       <div className="flex-1 min-w-0 pt-1 break-words [overflow-wrap:anywhere]">
         {plan && <PlanCard planText={plan} />}
 
-        {displayText
-          ? <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD}>{displayText}</ReactMarkdown>
+        {bodyText
+          ? <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD}>{bodyText}</ReactMarkdown>
           : msg.streaming
             ? <span className="text-hint italic text-sm">Thinking…</span>
             : null
