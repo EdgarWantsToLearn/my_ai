@@ -430,6 +430,186 @@ def _history_to_ollama_messages(history: list[dict]) -> list[dict]:
     return messages
 
 
+# Matches the start of a raw JSON tool-call block (object or array-wrapped) that
+# the model may emit in plain text instead of using the native tool-calling API.
+# This regex searches for '{"name":' or '{"function":' with generous spacing.
+_JSON_START_RE = re.compile(r'(?:\[\s*)?\{\s*"(?:name|function)"\s*:')
+_JSON_DECODER = json.JSONDecoder()
+
+# Set of tool names actually registered in the schema — used to distinguish real
+# tool calls from code dicts or hallucinated tool names like write_function.
+_VALID_TOOL_NAMES: frozenset[str] = frozenset(
+    s["name"] for s in TOOL_SCHEMAS if s.get("name")
+)
+
+
+# Parameter keys to try when extracting displayable content from a hallucinated call.
+_CONTENT_KEYS = ("message", "code", "content", "text", "response", "result", "output")
+
+
+def _content_from_obj(obj: dict) -> str:
+    """Return the most meaningful string buried in a hallucinated tool call's params."""
+    params = obj.get("parameters") or obj.get("arguments") or {}
+    if not isinstance(params, dict):
+        return ""
+    for key in _CONTENT_KEYS:
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    # Fall back to the single string value when there is exactly one.
+    str_vals = [v for v in params.values() if isinstance(v, str) and v.strip()]
+    if len(str_vals) == 1:
+        return str_vals[0].strip()
+    return ""
+
+
+def _sanitize_json(s: str) -> str:
+    """Fix the most common Llama 3 JSON encoding mistakes before a second parse attempt.
+
+    Llama often forgets to escape literal newlines / tabs inside string values,
+    and sometimes adds trailing commas.  Neither is valid JSON; this fixes both.
+    """
+    s = s.replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+    s = re.sub(r',(\s*[}\]])', r'\1', s)   # trailing commas before } or ]
+    return s
+
+
+def _find_json_end(text: str, start: int) -> int:
+    """Return the index just past the balanced closing brace/bracket of a JSON
+    value that begins at *start*.  Returns -1 when no balanced close is found.
+
+    Works even when the JSON content is malformed — only counts braces/brackets
+    that are outside of string literals.
+    """
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if ch == '\\':
+                i += 2          # skip the escaped character
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in '{[':
+                depth += 1
+            elif ch in '}]':
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def _extract_json_tool_calls(text: str) -> tuple[list[dict], str]:
+    """Scan *text* for raw JSON tool-call blocks and extract them.
+
+    Handles:
+    - Single objects:  {"name": "...", "parameters": {...}}
+    - Array-wrapped:   [{"name": "...", "parameters": {...}}, ...]
+    - Both "parameters" and "arguments" key variants
+    - Multiple consecutive tool calls anywhere in the text
+
+    Uses json.JSONDecoder.raw_decode for correct nested-brace handling.
+    Returns (tool_call_dicts, cleaned_text) where cleaned_text has every
+    matched JSON block removed so nothing leaks into the UI.
+    """
+    # valid_spans   → real tool calls to execute:   (start, end, [parsed_obj, ...])
+    # unknown_spans → hallucinated tools to replace: (start, end, extracted_content)
+    # delete_spans  → malformed but tool-shaped:     (start, end)  — silently dropped
+    valid_spans:   list[tuple[int, int, list[dict]]] = []
+    unknown_spans: list[tuple[int, int, str]]        = []
+    delete_spans:  list[tuple[int, int]]             = []
+
+    pos = 0
+    while pos < len(text):
+        m = _JSON_START_RE.search(text, pos)
+        if m is None:
+            break
+
+        obj: dict | list | None = None
+        end: int = -1
+
+        # ── Strategy 1: strict JSON parsing ──────────────────────────────────
+        try:
+            obj, end = _JSON_DECODER.raw_decode(text, m.start())
+        except json.JSONDecodeError:
+            pass
+
+        # ── Strategy 2: sanitized parsing (fixes Llama encoding mistakes) ────
+        if obj is None:
+            end = _find_json_end(text, m.start())
+            if end != -1:
+                try:
+                    obj = json.loads(_sanitize_json(text[m.start():end]))
+                except json.JSONDecodeError:
+                    pass
+
+        # ── Strategy 3: shape-based deletion (looks like a call, can't parse) ─
+        if obj is None:
+            if end != -1:
+                candidate = text[m.start():end]
+                if re.search(r'"(?:parameters|arguments)"\s*:', candidate):
+                    delete_spans.append((m.start(), end))
+                    pos = end
+                    continue
+            pos = m.end()
+            continue
+
+        # ── Classify the parsed object ────────────────────────────────────────
+        if isinstance(obj, list):
+            valid_objs   = [o for o in obj if isinstance(o, dict)
+                            and o.get("name") in _VALID_TOOL_NAMES]
+            invalid_objs = [o for o in obj if isinstance(o, dict)
+                            and "name" in o and o.get("name") not in _VALID_TOOL_NAMES]
+            if valid_objs:
+                valid_spans.append((m.start(), end, valid_objs))
+            elif invalid_objs:
+                unknown_spans.append((m.start(), end, _content_from_obj(invalid_objs[0])))
+        elif isinstance(obj, dict):
+            name = obj.get("name")
+            if name in _VALID_TOOL_NAMES:
+                valid_spans.append((m.start(), end, [obj]))
+            elif "name" in obj:
+                unknown_spans.append((m.start(), end, _content_from_obj(obj)))
+        pos = end
+
+    tc_dicts: list[dict] = []
+    clean = text
+
+    # Merge all span types and process in reverse order so slicing stays valid.
+    all_spans: list[tuple[int, int, str, object]] = (
+        [(s, e, "valid",   objs)    for s, e, objs    in valid_spans]   +
+        [(s, e, "unknown", content) for s, e, content in unknown_spans] +
+        [(s, e, "delete",  None)    for s, e          in delete_spans]
+    )
+    all_spans.sort(key=lambda x: x[0], reverse=True)
+
+    for start, end, kind, data in all_spans:
+        if kind == "valid":
+            group = []
+            for obj in data:  # type: ignore[union-attr]
+                args = obj.get("parameters") or obj.get("arguments") or {}
+                group.append({
+                    "id": f"tool_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {"name": obj.get("name"), "arguments": args},
+                })
+            tc_dicts = group + tc_dicts
+            clean = clean[:start] + clean[end:]
+        elif kind == "unknown":
+            replacement = ("\n" + data + "\n") if data else ""  # type: ignore[operator]
+            clean = clean[:start] + replacement + clean[end:]
+        else:  # "delete" — malformed tool-call-shaped block, silently removed
+            clean = clean[:start] + clean[end:]
+
+    return tc_dicts, clean.strip()
+
+
 async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -> ModelResponse:
     retry_statuses = {429, 500, 502, 503, 504}
 
@@ -453,6 +633,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         endpoint = f"{client.base_url}/api/chat"
         http_client = _get_http_client()
         if on_text_chunk is not None:
+            stream_buf = ""  # holds text that might be the start of a JSON tool call
             async with http_client.stream("POST", endpoint, json=payload) as response:
                 if response.status_code >= 400:
                     body = await response.aread()
@@ -470,8 +651,82 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
 
                     delta = message.get("content") or ""
                     if delta:
-                        text_parts.append(delta)
-                        on_text_chunk(delta)
+                        stream_buf += delta
+                        # Flush everything up to the first potential JSON tool-call start.
+                        m = _JSON_START_RE.search(stream_buf)
+                        if m is None:
+                            text_parts.append(stream_buf)
+                            on_text_chunk(stream_buf)
+                            stream_buf = ""
+                        else:
+                            safe = stream_buf[:m.start()]
+                            if safe:
+                                text_parts.append(safe)
+                                on_text_chunk(safe)
+                            stream_buf = stream_buf[m.start():]  # hold back candidate
+
+                            # Try to parse the candidate right now so we can decide
+                            # whether it is a real tool call or just a code dict.
+                            try:
+                                cand, cand_end = _JSON_DECODER.raw_decode(stream_buf)
+                                cand_objs = cand if isinstance(cand, list) else [cand]
+                                is_real = any(
+                                    isinstance(o, dict) and o.get("name") in _VALID_TOOL_NAMES
+                                    for o in cand_objs
+                                )
+                                if not is_real:
+                                    # Hallucinated tool or code dict — extract the
+                                    # useful content and flush that instead of raw JSON.
+                                    content_parts = [
+                                        _content_from_obj(o) for o in cand_objs
+                                        if isinstance(o, dict) and "name" in o
+                                    ]
+                                    chunk = "\n\n".join(p for p in content_parts if p)
+                                    if chunk:
+                                        text_parts.append(chunk)
+                                        on_text_chunk(chunk)
+                                    stream_buf = stream_buf[cand_end:]
+                                # else: real tool call — keep buffered until drain.
+                            except json.JSONDecodeError:
+                                # Strict parse failed — try sanitized version in case
+                                # Llama emitted unescaped newlines or trailing commas.
+                                san_end = _find_json_end(stream_buf, 0)
+                                if san_end != -1:
+                                    try:
+                                        san_obj = json.loads(_sanitize_json(stream_buf[:san_end]))
+                                        san_objs = san_obj if isinstance(san_obj, list) else [san_obj]
+                                        if any(isinstance(o, dict) and o.get("name") in _VALID_TOOL_NAMES
+                                               for o in san_objs):
+                                            pass  # dirty but real — keep buffered, drain handles it
+                                        else:
+                                            parts = [_content_from_obj(o) for o in san_objs
+                                                     if isinstance(o, dict) and "name" in o]
+                                            chunk = "\n\n".join(p for p in parts if p)
+                                            if chunk:
+                                                text_parts.append(chunk)
+                                                on_text_chunk(chunk)
+                                            stream_buf = stream_buf[san_end:]
+                                    except json.JSONDecodeError:
+                                        pass  # genuinely incomplete — fall through to cap
+
+                                # Buffer cap: 16 KB covers the largest realistic tool calls
+                                # (write_file with a full source file).  When exceeded,
+                                # run the full extractor so we never dump raw JSON.
+                                if len(stream_buf) > 16384:
+                                    extra_tcs, clean_buf = _extract_json_tool_calls(stream_buf)
+                                    for tc_dict in extra_tcs:
+                                        fn = tc_dict.get("function") or {}
+                                        args = fn.get("arguments") or {}
+                                        tool_calls.append(ToolUseBlock(
+                                            type="tool_use",
+                                            id=tc_dict.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                                            name=fn.get("name", ""),
+                                            input=args if isinstance(args, dict) else {},
+                                        ))
+                                    if clean_buf:
+                                        text_parts.append(clean_buf)
+                                        on_text_chunk(clean_buf)
+                                    stream_buf = ""
 
                     for tc in message.get("tool_calls") or []:
                         fn = tc.get("function") or {}
@@ -489,6 +744,22 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                 input=args if isinstance(args, dict) else {},
                             )
                         )
+
+            # Drain stream_buf: extract any complete JSON tool calls, flush the rest.
+            if stream_buf:
+                extra_tcs, clean_buf = _extract_json_tool_calls(stream_buf)
+                for tc_dict in extra_tcs:
+                    fn = tc_dict.get("function") or {}
+                    args = fn.get("arguments") or {}
+                    tool_calls.append(ToolUseBlock(
+                        type="tool_use",
+                        id=tc_dict.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                        name=fn.get("name", ""),
+                        input=args if isinstance(args, dict) else {},
+                    ))
+                if clean_buf:
+                    text_parts.append(clean_buf)
+                    on_text_chunk(clean_buf)
         else:
             response = await http_client.post(endpoint, json=payload)
             if response.status_code >= 400:
@@ -502,26 +773,26 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
 
             content = message.get("content") or ""
 
-            # Fallback parser to catch raw JSON tool calls in text (local models like Llama 3.1)
-            json_match = re.search(r'\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"parameters"\s*:\s*\{.*?\}\s*\}', content, re.DOTALL)
-            if json_match and not message.get("tool_calls"):
-                try:
-                    raw_json = json.loads(json_match.group(0))
-                    message["tool_calls"] = message.get("tool_calls", [])
-                    message["tool_calls"].append({
-                        "id": f"tool_{uuid.uuid4().hex[:8]}",
-                        "type": "function",
-                        "function": {
-                            "name": raw_json.get("name"),
-                            "arguments": raw_json.get("parameters", {}),
-                        },
-                    })
-                    content = content.replace(json_match.group(0), "").strip()
-                except Exception:
-                    pass
-
+            # Fallback parser: extract all raw JSON tool calls the model may have emitted
+            # as plain text (common with local models like Llama 3.1).
             if content:
-                text_parts.append(content)
+                extra_tcs, content = _extract_json_tool_calls(content)
+                for tc_dict in extra_tcs:
+                    fn = tc_dict.get("function") or {}
+                    args = fn.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            args = {}
+                    tool_calls.append(ToolUseBlock(
+                        type="tool_use",
+                        id=tc_dict.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                        name=fn.get("name", ""),
+                        input=args if isinstance(args, dict) else {},
+                    ))
+                if content:
+                    text_parts.append(content)
 
             for tc in message.get("tool_calls") or []:
                 fn = tc.get("function") or {}
