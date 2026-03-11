@@ -45,7 +45,14 @@
       "Bash(python3:*)",
       "Bash(curl:*)",
       "Bash(grep :8000:*)",
-      "Bash(cd C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai:*)"
+      "Bash(cd C:\\\\Users\\\\Edgar Rajau\\\\OneDrive\\\\Bureau\\\\Bureau\\\\claude\\\\code\\\\my_ai:*)",
+      "Bash(grep :8001 :*)",
+      "Bash(taskkill:*)",
+      "Bash(cmd:*)",
+      "Bash(netstat -ano 2>/dev/null | grep \":8001 \" | grep LISTENING | head -3 && echo \"done\")",
+      "Bash(netstat -ano | findstr \":8001\" 2>&1)",
+      "Bash(echo clear:*)",
+      "Bash(echo no process on 8001:*)"
     ]
   }
 }

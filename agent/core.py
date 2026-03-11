@@ -446,6 +446,86 @@ _VALID_TOOL_NAMES: frozenset[str] = frozenset(
 # Parameter keys to try when extracting displayable content from a hallucinated call.
 _CONTENT_KEYS = ("message", "code", "content", "text", "response", "result", "output")
 
+# ── XML block stripping ────────────────────────────────────────────────────────
+# The model may emit <thinking> and <plan> blocks as regular text.  We strip
+# them before they reach the user — both in the final response and in the stream.
+_THINKING_RE = re.compile(r"<thinking>.*?</thinking>", re.DOTALL | re.IGNORECASE)
+_PLAN_RE      = re.compile(r"<plan>.*?</plan>",        re.DOTALL | re.IGNORECASE)
+
+
+def _strip_xml_blocks(text: str) -> str:
+    """Remove <thinking>…</thinking> and <plan>…</plan> blocks from text."""
+    text = _THINKING_RE.sub("", text)
+    text = _PLAN_RE.sub("", text)
+    return text.strip()
+
+
+class _ThinkingBlockFilter:
+    """
+    Stateful streaming filter that suppresses <thinking> and <plan> blocks.
+
+    Feed incoming stream chunks via feed(); call flush() after the stream ends
+    to emit any buffered trailing text.  The real on_text_chunk callback is
+    only called with content that is outside a suppressed block.
+    """
+    _OPEN_TAGS  = ("<thinking>", "<plan>")
+    _CLOSE_TAGS = {"<thinking>": "</thinking>", "<plan>": "</plan>"}
+    _MAX_TAG_LEN = max(len(t) for t in _OPEN_TAGS)
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._buf: str = ""
+        self._suppressed: str | None = None  # currently open suppressed tag
+
+    def feed(self, chunk: str) -> None:
+        self._buf += chunk
+        while True:
+            if self._suppressed:
+                close = self._CLOSE_TAGS[self._suppressed]
+                idx = self._buf.find(close)
+                if idx == -1:
+                    # Still inside block — keep only a tail large enough to
+                    # detect a split closing tag on the next chunk.
+                    keep = len(close) - 1
+                    self._buf = self._buf[-keep:] if len(self._buf) > keep else self._buf
+                    break
+                # Closing tag found — resume after it.
+                self._buf = self._buf[idx + len(close):]
+                self._suppressed = None
+                # Loop: there may be more content (or another open tag) after.
+            else:
+                # Search for the earliest opening tag.
+                earliest_idx = len(self._buf) + 1
+                earliest_tag = None
+                for tag in self._OPEN_TAGS:
+                    i = self._buf.find(tag)
+                    if 0 <= i < earliest_idx:
+                        earliest_idx = i
+                        earliest_tag = tag
+
+                if earliest_tag is None:
+                    # No opening tag found — flush everything except a short tail
+                    # in case the next chunk completes a tag that started here.
+                    safe_len = max(0, len(self._buf) - self._MAX_TAG_LEN)
+                    if safe_len > 0:
+                        self._callback(self._buf[:safe_len])
+                        self._buf = self._buf[safe_len:]
+                    break
+                else:
+                    # Flush text before the opening tag, then suppress.
+                    if earliest_idx > 0:
+                        self._callback(self._buf[:earliest_idx])
+                    self._buf = self._buf[earliest_idx + len(earliest_tag):]
+                    self._suppressed = earliest_tag
+                    # Loop: consume the suppressed block.
+
+    def flush(self) -> None:
+        """Emit any remaining buffered text (only if not inside a suppressed block)."""
+        if not self._suppressed and self._buf:
+            self._callback(self._buf)
+        self._buf = ""
+        self._suppressed = None
+
 
 def _content_from_obj(obj: dict) -> str:
     """Return the most meaningful string buried in a hallucinated tool call's params."""
@@ -633,6 +713,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         endpoint = f"{client.base_url}/api/chat"
         http_client = _get_http_client()
         if on_text_chunk is not None:
+            _tf = _ThinkingBlockFilter(on_text_chunk)
             stream_buf = ""  # holds text that might be the start of a JSON tool call
             async with http_client.stream("POST", endpoint, json=payload) as response:
                 if response.status_code >= 400:
@@ -656,13 +737,13 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                         m = _JSON_START_RE.search(stream_buf)
                         if m is None:
                             text_parts.append(stream_buf)
-                            on_text_chunk(stream_buf)
+                            _tf.feed(stream_buf)
                             stream_buf = ""
                         else:
                             safe = stream_buf[:m.start()]
                             if safe:
                                 text_parts.append(safe)
-                                on_text_chunk(safe)
+                                _tf.feed(safe)
                             stream_buf = stream_buf[m.start():]  # hold back candidate
 
                             # Try to parse the candidate right now so we can decide
@@ -684,7 +765,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                     chunk = "\n\n".join(p for p in content_parts if p)
                                     if chunk:
                                         text_parts.append(chunk)
-                                        on_text_chunk(chunk)
+                                        _tf.feed(chunk)
                                     stream_buf = stream_buf[cand_end:]
                                 # else: real tool call — keep buffered until drain.
                             except json.JSONDecodeError:
@@ -704,7 +785,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                             chunk = "\n\n".join(p for p in parts if p)
                                             if chunk:
                                                 text_parts.append(chunk)
-                                                on_text_chunk(chunk)
+                                                _tf.feed(chunk)
                                             stream_buf = stream_buf[san_end:]
                                     except json.JSONDecodeError:
                                         pass  # genuinely incomplete — fall through to cap
@@ -725,7 +806,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                         ))
                                     if clean_buf:
                                         text_parts.append(clean_buf)
-                                        on_text_chunk(clean_buf)
+                                        _tf.feed(clean_buf)
                                     stream_buf = ""
 
                     for tc in message.get("tool_calls") or []:
@@ -759,7 +840,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                     ))
                 if clean_buf:
                     text_parts.append(clean_buf)
-                    on_text_chunk(clean_buf)
+                    _tf.feed(clean_buf)
+            _tf.flush()
         else:
             response = await http_client.post(endpoint, json=payload)
             if response.status_code >= 400:
@@ -851,6 +933,8 @@ def _get_encoder():
 
 
 def _count_tokens_tiktoken(text: str) -> int:
+    if not isinstance(text, str):
+        return 1
     enc = _get_encoder()
     if enc is not None:
         return len(enc.encode(text))
@@ -929,9 +1013,17 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
         wrapped = "\n---\n".join(f"<retrieved_past_exchange>\n{p}\n</retrieved_past_exchange>" for p in past)
         parts.append("### Relevant past exchanges\n" + wrapped)
 
-    return "\n\n".join(parts)
+    if not parts:
+        return ""
+    header = (
+        "Use the content below as reference only. "
+        "Do NOT reproduce it verbatim or output raw JSON — "
+        "integrate the information naturally into your reply.\n\n"
+    )
+    return header + "\n\n".join(parts)
 
 
 def _extract_text(response: ModelResponse) -> str:
-    return "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
+    raw = "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
+    return _strip_xml_blocks(raw)
 

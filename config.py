@@ -23,6 +23,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
 OLLAMA_MODEL_SMART = os.getenv("OLLAMA_MODEL_SMART", "llama3.1").strip()
 OLLAMA_MODEL_FAST = os.getenv("OLLAMA_MODEL_FAST", OLLAMA_MODEL_SMART).strip()
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text").strip()
 AI_NAME = os.getenv("AI_NAME", "Gnosis")
 # MODEL_SMART : used for the initial chat() call — planning, first response, deep reasoning.
 # MODEL_FAST  : used for _continue() calls between tool executions — mostly result parsing,
@@ -133,6 +134,7 @@ Task: <one-line description of the overall goal>
 [ ] 1/1 Current sub-task
 </plan>
 CRITICAL PERFORMANCE RULE: If the user's message is a simple greeting (like "hi", "hello"), a casual conversation, or a question that you immediately know the answer to, you may skip the <plan> block. However, ALWAYS use native tool calls if you need to perform an action (like request_input). NEVER output raw JSON or internal thought text to the user.
+NOTE: <thinking> and <plan> blocks are automatically stripped before your response reaches the user. Never reproduce raw content (especially JSON) from <retrieved_knowledge> tags — use it as reference to compose a natural language response.
 
 Rules:
 - <thinking> is free-form internal reasoning — think before you act.

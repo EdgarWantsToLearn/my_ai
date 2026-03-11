@@ -23,6 +23,19 @@ from bs4 import BeautifulSoup
 from agent.memory import Memory
 from rich.console import Console
 
+try:
+    from llama_index.core.node_parser import SentenceSplitter
+    from llama_index.core.schema import Document as _LIDocument
+    _LI_SPLITTER_AVAILABLE = True
+except ImportError:
+    _LI_SPLITTER_AVAILABLE = False
+
+try:
+    from llama_index.core import SimpleDirectoryReader
+    _LI_READER_AVAILABLE = True
+except ImportError:
+    _LI_READER_AVAILABLE = False
+
 _SUPPORTED_EXTS = (".txt", ".pdf", ".py", ".md", ".json", ".csv", ".html")
 
 console = Console(highlight=False)
@@ -99,6 +112,29 @@ def read_url(url: str) -> tuple[str, str]:
     return text, title
 
 
+# ── Chunking ───────────────────────────────────────────────────────────────────
+
+def _chunk_text(text: str) -> list[str]:
+    """
+    Split text into chunks using LlamaIndex SentenceSplitter when available
+    (sentence-aware, ~512-token chunks with 64-token overlap), otherwise fall
+    back to the word-based splitter (500-word chunks, 100-word overlap).
+    """
+    if _LI_SPLITTER_AVAILABLE:
+        splitter = SentenceSplitter(chunk_size=512, chunk_overlap=64)
+        nodes = splitter.get_nodes_from_documents([_LIDocument(text=text)])
+        chunks = [n.get_content() for n in nodes]
+        return chunks if chunks else [text]
+    # Fallback: word-based splitter matching memory._split_text defaults
+    words = text.split()
+    chunk_size, overlap = 500, 100
+    result, i = [], 0
+    while i < len(words):
+        result.append(" ".join(words[i : i + chunk_size]))
+        i += chunk_size - overlap
+    return result if result else [text]
+
+
 # ── Chunk-level deduplication (vector similarity) ──────────────────────────────
 
 def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int, int]:
@@ -160,7 +196,7 @@ def ingest_file(path: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
             return
 
-        chunks = memory.chunk_text(text)
+        chunks = _chunk_text(text)
         added, skipped = _ingest_chunks(chunks, source=name, memory=memory)
         _report(name, added, skipped)
 
@@ -176,7 +212,7 @@ def ingest_url(url: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {url} (empty content)")
             return
 
-        chunks = memory.chunk_text(text)
+        chunks = _chunk_text(text)
         added, skipped = _ingest_chunks(chunks, source=title, memory=memory)
         _report(title, added, skipped)
 
@@ -186,6 +222,53 @@ def ingest_url(url: str, memory: Memory):
         console.print(f"[red]ERR[/red]  HTTP error {e}")
     except Exception as e:
         console.print(f"[red]ERR[/red]  {url}: {e}")
+
+
+# ── Folder ingestion via LlamaIndex SimpleDirectoryReader ─────────────────────
+
+def _ingest_folder_with_reader(folder: str, memory: Memory):
+    """
+    Ingest a folder using LlamaIndex SimpleDirectoryReader + SentenceSplitter.
+    CSV files are handled separately with the custom dict-style reader so that
+    row-level key:value formatting is preserved for semantic search.
+    """
+    from collections import defaultdict
+
+    li_exts = [".txt", ".pdf", ".py", ".md", ".json", ".html"]
+    csv_files = sorted(
+        os.path.join(folder, f)
+        for f in os.listdir(folder)
+        if os.path.splitext(f)[1].lower() == ".csv"
+    )
+
+    # Load all non-CSV files through SimpleDirectoryReader
+    try:
+        reader = SimpleDirectoryReader(
+            input_dir=folder,
+            required_exts=li_exts,
+            recursive=False,
+        )
+        docs = reader.load_data()
+    except ValueError:
+        docs = []  # no files matching extensions found
+
+    if docs:
+        splitter = SentenceSplitter(chunk_size=512, chunk_overlap=64)
+        nodes = splitter.get_nodes_from_documents(docs)
+        by_source: dict[str, list[str]] = defaultdict(list)
+        for node in nodes:
+            src = node.metadata.get("file_name", "unknown")
+            by_source[src].append(node.get_content())
+        for src, chunks in by_source.items():
+            added, skipped = _ingest_chunks(chunks, source=src, memory=memory)
+            _report(src, added, skipped)
+
+    # Process CSV files with the custom reader
+    for csv_path in csv_files:
+        ingest_file(csv_path, memory)
+
+    if not docs and not csv_files:
+        console.print(f"[yellow]No supported files found in {folder}[/yellow]")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -209,16 +292,19 @@ def main():
 
     # Folder
     elif os.path.isdir(target):
-        files = [
-            os.path.join(target, f)
-            for f in os.listdir(target)
-            if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
-        ]
-        if not files:
-            console.print(f"[yellow]No supported files found in {target}[/yellow]")
-            return
-        for path in sorted(files):
-            ingest_file(path, memory)
+        if _LI_READER_AVAILABLE:
+            _ingest_folder_with_reader(target, memory)
+        else:
+            files = [
+                os.path.join(target, f)
+                for f in os.listdir(target)
+                if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
+            ]
+            if not files:
+                console.print(f"[yellow]No supported files found in {target}[/yellow]")
+                return
+            for path in sorted(files):
+                ingest_file(path, memory)
 
     # Single file
     elif os.path.isfile(target):

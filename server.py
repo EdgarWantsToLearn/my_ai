@@ -323,6 +323,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         })
 
                 except Exception as exc:
+                    import traceback
+                    logger.error("agent exception:\n%s", traceback.format_exc())
                     needs_input = False
                     queue.put_nowait({
                         "type": "error",

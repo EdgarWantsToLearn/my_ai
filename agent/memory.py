@@ -19,13 +19,31 @@ except ImportError:  # pragma: no cover - exercised in CI environments without c
     chromadb = None
     embedding_functions = None
 
+try:
+    from chromadb.utils.embedding_functions.ollama_embedding_function import (
+        OllamaEmbeddingFunction as _ChromaOllamaEF,
+    )
+    _OLLAMA_EF_AVAILABLE = True
+except ImportError:
+    _ChromaOllamaEF = None
+    _OLLAMA_EF_AVAILABLE = False
+
+from config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
+
 # Word limits used when condensing a dropped exchange into a summary.
 _SUMMARY_Q_WORDS = 40
 _SUMMARY_A_WORDS = 100
 
 # Similarity threshold for near-duplicate detection in the knowledge base.
-# ChromaDB returns squared L2 distance for unit-norm embeddings (all-MiniLM-L6-v2).
-# squared_L2 = 2 * (1 - cosine_similarity)  →  0.10 ≈ cosine_sim ≥ 0.95
+# ChromaDB returns squared L2 distance; for unit-norm embeddings the relation holds:
+#   squared_L2 = 2 * (1 - cosine_similarity)  →  0.10 ≈ cosine_sim ≥ 0.95
+# Applies to nomic-embed-text, mxbai-embed-large, and all-MiniLM-L6-v2.
+#
+# ⚠  MIGRATION NOTE: existing ChromaDB vectors were built with all-MiniLM-L6-v2
+#    (DefaultEmbeddingFunction).  After switching to nomic-embed-text, delete
+#    data/chroma_db/ and re-run ingest.py to rebuild the index in the new
+#    embedding space.  Without a rebuild, similarity search will still work but
+#    results will be semantically incorrect.
 _NEAR_DUPLICATE_THRESHOLD = 0.10
 
 
@@ -37,21 +55,17 @@ class Memory:
             )
 
         self.client = chromadb.PersistentClient(path=persist_dir)
-        self.ef = embedding_functions.DefaultEmbeddingFunction()
+        if _OLLAMA_EF_AVAILABLE:
+            self.ef = _ChromaOllamaEF(
+                url=OLLAMA_BASE_URL,
+                model_name=OLLAMA_EMBED_MODEL,
+            )
+        else:
+            self.ef = embedding_functions.DefaultEmbeddingFunction()
 
-        self.conversations = self.client.get_or_create_collection(
-            name="conversations",
-            embedding_function=self.ef,
-        )
-        self.knowledge = self.client.get_or_create_collection(
-            name="knowledge",
-            embedding_function=self.ef,
-        )
-        # Corrections = highest priority memory, built from user feedback
-        self.corrections = self.client.get_or_create_collection(
-            name="corrections",
-            embedding_function=self.ef,
-        )
+        self.conversations = self._open_collection("conversations")
+        self.knowledge     = self._open_collection("knowledge")
+        self.corrections   = self._open_collection("corrections")
 
         # Persistent pending-feedback file: survives process crashes.
         # Stored next to the chroma_db folder (e.g. data/last_exchange.json).
@@ -60,6 +74,36 @@ class Memory:
 
         # Restore ID from disk so boost_last_exchange() works after a restart.
         self._last_exchange_id: str = self._load_pending_id()
+
+    def _open_collection(self, name: str):
+        """
+        Open or create a ChromaDB collection with self.ef.
+
+        If the stored embedding-function config conflicts with self.ef (e.g. the
+        collection was previously built with DefaultEmbeddingFunction / MiniLM and
+        we are now switching to OllamaEmbeddingFunction), the collection is deleted
+        and recreated empty.  Existing embeddings in the old vector space are not
+        meaningful in the new space anyway, so dropping them is correct.
+        """
+        try:
+            return self.client.get_or_create_collection(
+                name=name,
+                embedding_function=self.ef,
+            )
+        except ValueError as exc:
+            if "Embedding function conflict" not in str(exc):
+                raise
+            import logging
+            logging.getLogger("ai_agent.memory").warning(
+                "Embedding function changed — dropping and rebuilding '%s' collection. "
+                "Re-run ingest.py to reload your knowledge base.",
+                name,
+            )
+            self.client.delete_collection(name)
+            return self.client.create_collection(
+                name=name,
+                embedding_function=self.ef,
+            )
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
@@ -451,7 +495,7 @@ def _rerank_by_recency(
     ]
 
     ranked = sorted(zip(combined, documents), key=lambda x: x[0], reverse=True)
-    return [doc for _, doc in ranked[:n]]
+    return [doc for _, doc in ranked[:n] if isinstance(doc, str)]
 
 
 def _split_text(text: str, chunk_size: int) -> list[str]:
