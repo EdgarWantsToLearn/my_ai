@@ -44,6 +44,7 @@ Large output protection
 
 import difflib
 import json
+import re
 import requests
 import subprocess
 import os
@@ -583,7 +584,12 @@ def update_plan(content: str = "") -> dict:
 
     SAFE: writes only to the designated plan file inside the data/ directory.
     """
-    _plan_state["content"] = content.strip()
+    content = content.strip()
+    # Reject plans that contain no numbered step markers ([ ] or [x]).
+    # These are trivial/hallucinated plans from simple responses, not real task plans.
+    if content and not re.search(r'\[\s*[x ]?\s*\]', content):
+        return {"success": True, "stored": 0}  # silently ignore
+    _plan_state["content"] = content
     _save_plan_to_disk()
     return {
         "success": True,
@@ -1149,7 +1155,8 @@ TOOL_SCHEMAS: list[dict] = [
         "description": (
             "Persist the agent's current task plan so it is re-injected into the "
             "system prompt on every loop iteration. "
-            "Call this immediately after outputting a <plan> block in your response. "
+            "ONLY call this when you have actually output a <plan> block for a multi-step coding task. "
+            "Do NOT call this for simple greetings, casual conversation, or any response where no <plan> block was created. "
             "Pass the raw text content of the plan (numbered steps with [ ] / [x] markers)."
         ),
         "input_schema": {

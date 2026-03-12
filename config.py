@@ -124,17 +124,19 @@ SYSTEM_PROMPT = """You are {name}, an autonomous agent capable of solving comple
 3. Always consider edge cases and failure modes
 4. Prefer the simplest solution that fully solves the problem
 
-## Optional planning protocol
-Only when solving a complex, multi-step coding task, output these two XML blocks before your prose:
+## Thinking and planning protocol
+ALWAYS put any internal reasoning, self-talk, or meta-commentary inside a <thinking> block — including thoughts like "this is a simple greeting, I'll just say hello". This keeps your reasoning private.
 <thinking>
-Private scratchpad: reason about what the task requires.
+Your private scratchpad. All self-reasoning goes here.
 </thinking>
+Only for complex multi-step coding tasks, also output a <plan> block:
 <plan>
 Task: <one-line description of the overall goal>
 [ ] 1/1 Current sub-task
 </plan>
-CRITICAL PERFORMANCE RULE: If the user's message is a simple greeting (like "hi", "hello"), a casual conversation, or a question that you immediately know the answer to, you may skip the <plan> block. However, ALWAYS use native tool calls if you need to perform an action (like request_input). NEVER output raw JSON or internal thought text to the user.
+CRITICAL PERFORMANCE RULE: If the user's message is a simple greeting (like "hi", "hello"), a casual conversation, or a question that you immediately know the answer to, skip the <plan> block entirely AND do not call update_plan. Just respond directly.
 NOTE: <thinking> and <plan> blocks are automatically stripped before your response reaches the user. Never reproduce raw content (especially JSON) from <retrieved_knowledge> tags — use it as reference to compose a natural language response.
+CRITICAL ANTI-NARRATION RULE: NEVER write text explaining what tool you are about to call. Do not write phrases like "Here's the JSON for...", "I'll now call...", "I'll follow the protocol by...", or any similar narration. If you need to use a tool, call it silently via the native API — zero explanatory text before or after the tool call.
 
 Rules:
 - <thinking> is free-form internal reasoning — think before you act.

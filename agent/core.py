@@ -170,9 +170,16 @@ class CodingAgent:
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
+        # Buffer the initial response instead of streaming it directly.
+        # This lets us inspect whether the model emitted tool-call narration
+        # (preamble before a JSON tool call) and strip it before anything
+        # reaches the client.  Chunks are replayed as-is when no tool calls
+        # were found; a single clean chunk is sent when tools fired.
+        _stream_chunks: list[str] = []
+        _buf_cb = (lambda chunk: _stream_chunks.append(chunk)) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
-            on_text_chunk=self._on_text_chunk,
+            on_text_chunk=_buf_cb,
             model=MODEL_SMART,
             system=self._build_system_prompt(),
             messages=self.history,
@@ -180,7 +187,20 @@ class CodingAgent:
         )
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
 
-        text_content = _extract_text(response)
+        has_tool_calls = any(getattr(b, "type", "") == "tool_use" for b in response.content)
+        if self._on_text_chunk and _stream_chunks:
+            if not has_tool_calls:
+                # Simple response with no tools: replay the buffered chunks so
+                # the client still gets a natural token-by-token stream.
+                for chunk in _stream_chunks:
+                    self._on_text_chunk(chunk)
+            else:
+                # Any text alongside a tool call is preamble, not the answer.
+                # The actual answer comes from _continue() after tools execute.
+                # Discard everything — don't send anything to the client here.
+                pass
+
+        text_content = _strip_tool_narration(_extract_text(response))
         self._last_user_message = user_message
         self._last_ai_response = text_content
 
@@ -460,6 +480,36 @@ def _strip_xml_blocks(text: str) -> str:
     return text.strip()
 
 
+# Lines matching any of these phrases are pure tool-call meta-commentary and
+# should never reach the user.  The phrases are specific enough that they
+# cannot appear in a legitimate answer.
+_TOOL_NARRATION_RE = re.compile(
+    r"(?m)^[ \t]*[^\n]*(?:"
+    r"i[\u2019']?ll\s+follow\s+the\s+protocol|"
+    r"json\s+function\s+call|"
+    r"here[\u2019']?s\s+(?:the\s+)?json\b|"
+    r"providing\s+a\s+json|"
+    r"the\s+protocol\s+requires|"
+    r"not\s+strictly\s+necessary\s+in\s+this\s+case|"
+    r"output\s+(?:the\s+)?(?:raw\s+)?json"
+    r")[^\n]*\n?",
+    re.IGNORECASE,
+)
+
+
+def _strip_tool_narration(text: str) -> str:
+    """Remove lines that are pure meta-commentary about JSON tool calls.
+
+    Local LLMs often preface raw JSON output with sentences like
+    "I'll follow the protocol by providing a JSON function call…".
+    After the JSON block is extracted, these sentences become noise.
+    """
+    if not text:
+        return text
+    cleaned = _TOOL_NARRATION_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 class _ThinkingBlockFilter:
     """
     Stateful streaming filter that suppresses <thinking> and <plan> blocks.
@@ -715,6 +765,11 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         if on_text_chunk is not None:
             _tf = _ThinkingBlockFilter(on_text_chunk)
             stream_buf = ""  # holds text that might be the start of a JSON tool call
+            # Text before a JSON candidate is held here instead of being flushed
+            # immediately.  When we confirm the candidate is a real tool call we
+            # strip any narration sentences and flush the remainder; when it turns
+            # out to be a hallucinated call we flush the held text unchanged.
+            pending_safe = ""
             async with http_client.stream("POST", endpoint, json=payload) as response:
                 if response.status_code >= 400:
                     body = await response.aread()
@@ -736,14 +791,17 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                         # Flush everything up to the first potential JSON tool-call start.
                         m = _JSON_START_RE.search(stream_buf)
                         if m is None:
-                            text_parts.append(stream_buf)
-                            _tf.feed(stream_buf)
+                            to_flush = pending_safe + stream_buf
+                            pending_safe = ""
+                            if to_flush:
+                                text_parts.append(to_flush)
+                                _tf.feed(to_flush)
                             stream_buf = ""
                         else:
-                            safe = stream_buf[:m.start()]
-                            if safe:
-                                text_parts.append(safe)
-                                _tf.feed(safe)
+                            # Accumulate pre-JSON text in pending_safe instead of
+                            # flushing it immediately — we need to decide whether
+                            # it is a preamble for a real tool call first.
+                            pending_safe += stream_buf[:m.start()]
                             stream_buf = stream_buf[m.start():]  # hold back candidate
 
                             # Try to parse the candidate right now so we can decide
@@ -756,8 +814,12 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                     for o in cand_objs
                                 )
                                 if not is_real:
-                                    # Hallucinated tool or code dict — extract the
-                                    # useful content and flush that instead of raw JSON.
+                                    # Hallucinated tool or code dict — flush pending_safe
+                                    # unchanged, then the extracted content.
+                                    if pending_safe:
+                                        text_parts.append(pending_safe)
+                                        _tf.feed(pending_safe)
+                                    pending_safe = ""
                                     content_parts = [
                                         _content_from_obj(o) for o in cand_objs
                                         if isinstance(o, dict) and "name" in o
@@ -767,7 +829,15 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                         text_parts.append(chunk)
                                         _tf.feed(chunk)
                                     stream_buf = stream_buf[cand_end:]
-                                # else: real tool call — keep buffered until drain.
+                                else:
+                                    # Real tool call — strip any tool-call narration from
+                                    # the held-back text and flush only the clean remainder.
+                                    clean_pre = _strip_tool_narration(pending_safe)
+                                    if clean_pre:
+                                        text_parts.append(clean_pre)
+                                        _tf.feed(clean_pre)
+                                    pending_safe = ""
+                                    # JSON stays in stream_buf; drain handles it.
                             except json.JSONDecodeError:
                                 # Strict parse failed — try sanitized version in case
                                 # Llama emitted unescaped newlines or trailing commas.
@@ -778,8 +848,17 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                         san_objs = san_obj if isinstance(san_obj, list) else [san_obj]
                                         if any(isinstance(o, dict) and o.get("name") in _VALID_TOOL_NAMES
                                                for o in san_objs):
-                                            pass  # dirty but real — keep buffered, drain handles it
+                                            # Dirty but real — strip narration and keep JSON buffered.
+                                            clean_pre = _strip_tool_narration(pending_safe)
+                                            if clean_pre:
+                                                text_parts.append(clean_pre)
+                                                _tf.feed(clean_pre)
+                                            pending_safe = ""
                                         else:
+                                            if pending_safe:
+                                                text_parts.append(pending_safe)
+                                                _tf.feed(pending_safe)
+                                            pending_safe = ""
                                             parts = [_content_from_obj(o) for o in san_objs
                                                      if isinstance(o, dict) and "name" in o]
                                             chunk = "\n\n".join(p for p in parts if p)
@@ -794,7 +873,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                 # (write_file with a full source file).  When exceeded,
                                 # run the full extractor so we never dump raw JSON.
                                 if len(stream_buf) > 16384:
-                                    extra_tcs, clean_buf = _extract_json_tool_calls(stream_buf)
+                                    extra_tcs, clean_buf = _extract_json_tool_calls(pending_safe + stream_buf)
+                                    pending_safe = ""
                                     for tc_dict in extra_tcs:
                                         fn = tc_dict.get("function") or {}
                                         args = fn.get("arguments") or {}
@@ -826,9 +906,10 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                             )
                         )
 
-            # Drain stream_buf: extract any complete JSON tool calls, flush the rest.
-            if stream_buf:
-                extra_tcs, clean_buf = _extract_json_tool_calls(stream_buf)
+            # Drain pending_safe + stream_buf: extract tool calls, flush the rest.
+            to_drain = pending_safe + stream_buf
+            if to_drain:
+                extra_tcs, clean_buf = _extract_json_tool_calls(to_drain)
                 for tc_dict in extra_tcs:
                     fn = tc_dict.get("function") or {}
                     args = fn.get("arguments") or {}
@@ -838,6 +919,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                         name=fn.get("name", ""),
                         input=args if isinstance(args, dict) else {},
                     ))
+                if extra_tcs:
+                    clean_buf = _strip_tool_narration(clean_buf)
                 if clean_buf:
                     text_parts.append(clean_buf)
                     _tf.feed(clean_buf)
@@ -859,6 +942,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             # as plain text (common with local models like Llama 3.1).
             if content:
                 extra_tcs, content = _extract_json_tool_calls(content)
+                if extra_tcs:
+                    content = _strip_tool_narration(content)
                 for tc_dict in extra_tcs:
                     fn = tc_dict.get("function") or {}
                     args = fn.get("arguments") or {}
