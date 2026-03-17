@@ -292,7 +292,7 @@ class TestGreetingNarrationNotShown(AgentNarrationTestBase):
         ).side_effect
 
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Explain the bug", on_text_chunk=lambda c: received.append(c))
 
         full = "".join(received)
         self.assertNotIn("Since the user", full,
@@ -307,7 +307,7 @@ class TestGreetingNarrationNotShown(AgentNarrationTestBase):
         ).side_effect
 
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Explain the bug", on_text_chunk=lambda c: received.append(c))
 
         self.assertIn("hello", "".join(received))
 
@@ -352,7 +352,7 @@ class TestContinueNarrationNotShown(AgentNarrationTestBase):
 
     async def test_narration_from_first_call_not_shown(self):
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Plan the task", on_text_chunk=lambda c: received.append(c))
 
         full = "".join(received)
         self.assertNotIn("Since the user", full)
@@ -360,7 +360,7 @@ class TestContinueNarrationNotShown(AgentNarrationTestBase):
 
     async def test_final_answer_is_shown(self):
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Plan the task", on_text_chunk=lambda c: received.append(c))
 
         self.assertIn("hello", "".join(received))
 
@@ -392,7 +392,7 @@ class TestContinueNarrationInSecondCall(AgentNarrationTestBase):
 
     async def test_narration_from_continue_not_shown(self):
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Plan the task", on_text_chunk=lambda c: received.append(c))
 
         full = "".join(received)
         self.assertNotIn("Since the user", full,
@@ -400,7 +400,7 @@ class TestContinueNarrationInSecondCall(AgentNarrationTestBase):
 
     async def test_final_answer_from_continue_is_shown(self):
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Plan the task", on_text_chunk=lambda c: received.append(c))
 
         self.assertIn("hello", "".join(received))
 
@@ -423,7 +423,7 @@ class TestRawJsonToolCallNormalized(AgentNarrationTestBase):
 
     async def test_raw_json_is_not_shown(self):
         received: list[str] = []
-        await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        await self.agent.run_task("Please update the plan", on_text_chunk=lambda c: received.append(c))
 
         full = "".join(received)
         self.assertNotIn('"name": "update_plan"', full)
@@ -462,7 +462,7 @@ class TestContinueWithToolCallNarrationDiscarded(AgentNarrationTestBase):
 
     async def test_narration_discarded_when_continue_has_tool_call(self):
         received: list[str] = []
-        outcome = await self.agent.run_task("hi", on_text_chunk=lambda c: received.append(c))
+        outcome = await self.agent.run_task("Please update the plan", on_text_chunk=lambda c: received.append(c))
 
         full = "".join(received)
         self.assertNotIn("Since the user", full)

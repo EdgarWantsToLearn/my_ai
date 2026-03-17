@@ -9,9 +9,20 @@ export function resolveWsUrl(): string {
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${protocol}//${window.location.host}/ws`   // same host:port as Next.js
+    const isLocalDev =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1'
+
+    // In local dev the Next.js app runs on :3000 while the backend defaults
+    // to :8001. Point directly at the backend so the browser does not depend
+    // on websocket proxy/rewrite behavior.
+    if (isLocalDev && window.location.port === '3000') {
+      return `${protocol}//${window.location.hostname}:8001/ws`
+    }
+
+    return `${protocol}//${window.location.host}/ws`
   }
-  return 'ws://127.0.0.1:3000/ws'
+  return 'ws://127.0.0.1:8001/ws'
 }
 
 export const TOOL_META: Record<string, { label: string; Icon: ToolIcon; accent: string }> = {

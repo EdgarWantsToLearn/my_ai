@@ -3,6 +3,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from collections.abc import Awaitable
 
 import httpx
 
@@ -140,29 +141,34 @@ class CodingAgent:
         self._autonomous_steps: int = 0
         self._on_text_chunk = None
         self._last_timings_ms: dict[str, float] = {}
+        self._background_tasks: set[asyncio.Task] = set()
 
-    async def chat(self, user_message: str) -> ModelResponse:
+    async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
 
-        t_retrieve0 = asyncio.get_running_loop().time()
-        corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
-            asyncio.to_thread(self.memory.search_corrections, user_message, n=2),
-            asyncio.to_thread(self.memory.search_knowledge, user_message, n=3),
-            asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST),
-        )
-        retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
+        retrieve_ms = 0.0
+        prune_ms = 0.0
+        memory_context = ""
+        if use_rag:
+            t_retrieve0 = asyncio.get_running_loop().time()
+            corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
+                asyncio.to_thread(self.memory.search_corrections, user_message, n=2),
+                asyncio.to_thread(self.memory.search_knowledge, user_message, n=3),
+                asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST),
+            )
+            retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
 
-        t_prune0 = asyncio.get_running_loop().time()
-        corrections, knowledge_chunks, past_exchanges = await _prune_context(
-            corrections,
-            knowledge_chunks,
-            past_exchanges,
-            memory=self.memory,
-            summary_cap_per_turn=_SUMMARY_CAP_PER_TURN,
-        )
-        prune_ms = (asyncio.get_running_loop().time() - t_prune0) * 1000.0
+            t_prune0 = asyncio.get_running_loop().time()
+            corrections, knowledge_chunks, past_exchanges = await _prune_context(
+                corrections,
+                knowledge_chunks,
+                past_exchanges,
+                memory=self.memory,
+                summary_cap_per_turn=_SUMMARY_CAP_PER_TURN,
+            )
+            prune_ms = (asyncio.get_running_loop().time() - t_prune0) * 1000.0
 
-        memory_context = _build_memory_context(corrections, knowledge_chunks, past_exchanges)
+            memory_context = _build_memory_context(corrections, knowledge_chunks, past_exchanges)
         enriched_message = user_message
         if memory_context:
             enriched_message = f"{memory_context}\n\n---\nUser question: {user_message}"
@@ -208,14 +214,17 @@ class CodingAgent:
         self._last_ai_response = text_content
 
         if text_content:
-            await asyncio.to_thread(self.memory.save_exchange, user_message, text_content)
+            self._fire_and_forget(
+                self._persist_exchange(user_message=user_message, ai_message=text_content)
+            )
         else:
             tools_called = [b.name for b in response.content if getattr(b, "type", "") == "tool_use"]
             if tools_called:
-                await asyncio.to_thread(
-                    self.memory.save_exchange,
-                    user_message,
-                    f"[Agent responded with tool calls: {', '.join(tools_called)}]",
+                self._fire_and_forget(
+                    self._persist_exchange(
+                        user_message=user_message,
+                        ai_message=f"[Agent responded with tool calls: {', '.join(tools_called)}]",
+                    )
                 )
 
         self.history.append({"role": "assistant", "content": response.content})
@@ -223,6 +232,7 @@ class CodingAgent:
             "retrieve": round(retrieve_ms, 1),
             "prune": round(prune_ms, 1),
             "model_first": round(model_ms, 1),
+            "persist": 0.0,
             "total_first": round((asyncio.get_running_loop().time() - t0) * 1000.0, 1),
         }
         return response
@@ -247,6 +257,24 @@ class CodingAgent:
         self.history = []
         self._last_timings_ms = {}
         reset_plan()
+
+    def _fire_and_forget(self, coro: Awaitable[None]) -> None:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+
+        def _discard_finished(finished: asyncio.Task) -> None:
+            self._background_tasks.discard(finished)
+            try:
+                finished.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        task.add_done_callback(_discard_finished)
+
+    async def _persist_exchange(self, user_message: str, ai_message: str) -> None:
+        await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message)
 
     def _build_system_prompt(self) -> str:
         plan = get_current_plan()
@@ -353,7 +381,24 @@ class CodingAgent:
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
         self._on_text_chunk = on_text_chunk
-        response = await self.chat(user_message)
+
+        if _is_simple_greeting(user_message):
+            reply = "hello"
+            self._last_user_message = user_message
+            self._last_ai_response = reply
+            self.history.append({"role": "user", "content": user_message})
+            self.history.append({"role": "assistant", "content": [TextBlock(type="text", text=reply)]})
+            self._last_timings_ms = {
+                "retrieve": 0.0,
+                "prune": 0.0,
+                "model_first": 0.0,
+                "persist": 0.0,
+                "total_first": 0.0,
+                "fast_path": 1.0,
+            }
+            return TaskOutcome(response=reply, reason="done", was_streamed=False)
+
+        response = await self.chat(user_message, use_rag=_should_use_rag(user_message))
         return await self._agentic_loop(response, on_tool_result)
 
     async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
@@ -1134,6 +1179,35 @@ def _build_memory_context(corrections: list, knowledge: list, past: list) -> str
 def _extract_text(response: ModelResponse) -> str:
     raw = "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
     return _strip_xml_blocks(raw)
+
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|howdy|good\s+(?:morning|afternoon|evening))[\s!.?]*$",
+    re.IGNORECASE,
+)
+
+_RAG_HINT_RE = re.compile(
+    r"\b(memory|remember|remind|previous|earlier|before|again|conversation|correction|feedback|context|last\s+time)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_simple_greeting(message: str) -> bool:
+    """
+    Return True for short salutations that should not pay the RAG retrieval tax.
+
+    This is intentionally narrow: it only catches obvious greetings and avoids
+    short but meaningful requests like "help with git" or "hello world code".
+    """
+    return bool(_GREETING_RE.match(message or ""))
+
+
+def _should_use_rag(message: str) -> bool:
+    """Return True only when the prompt suggests prior-memory context matters."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    return bool(_RAG_HINT_RE.search(text))
 
 
 def _normalize_response(response: ModelResponse) -> ModelResponse:

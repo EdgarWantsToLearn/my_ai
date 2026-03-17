@@ -17,6 +17,8 @@ Usage: python -m pytest test_main.py -v
 """
 
 import unittest
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agent.core import CodingAgent, TaskOutcome
@@ -82,6 +84,8 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
     """
 
     def setUp(self):
+        self.shared_memory_patcher = patch("agent.core._shared_memory", None)
+        self.shared_memory_patcher.start()
 
         # ── Memory (ChromaDB) ──────────────────────────────────────────────────
         self.memory_patcher = patch("agent.core.Memory")
@@ -120,6 +124,7 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
         self.agent = CodingAgent()
 
     def tearDown(self):
+        self.shared_memory_patcher.stop()
         self.memory_patcher.stop()
         self.plan_patcher.stop()
         self.api_patcher.stop()
@@ -142,11 +147,12 @@ class TestSimpleTextResponse(AgentTestBase):
         self.assertIsInstance(outcome, TaskOutcome)
         self.assertEqual(outcome.reason, "done")
         self.assertEqual(outcome.response, "The answer is 42.")
+        self.assertIn("persist", self.agent.get_last_timings())
 
     async def test_api_called_exactly_once(self):
         self.mock_api.side_effect = [_text_response("Hello!")]
 
-        await self.agent.run_task("Hi")
+        await self.agent.run_task("What is the answer?")
 
         # chat() makes one API call; no _continue() needed when there are no tools.
         self.assertEqual(self.mock_api.call_count, 1)
@@ -157,6 +163,59 @@ class TestSimpleTextResponse(AgentTestBase):
         await self.agent.run_task("Explain recursion.")
 
         self.mock_security.call.assert_not_called()
+
+    async def test_generic_prompt_skips_rag(self):
+        self.mock_api.side_effect = [_text_response("Here is the answer.")]
+
+        await self.agent.run_task("What is the answer?")
+
+        self.mock_memory.search_corrections.assert_not_called()
+        self.mock_memory.search_knowledge.assert_not_called()
+        self.mock_memory.search_conversations.assert_not_called()
+
+    async def test_memory_prompt_uses_rag(self):
+        self.mock_api.side_effect = [_text_response("Here is the answer.")]
+
+        await self.agent.run_task("Do you remember the earlier plan?")
+
+        self.assertEqual(self.mock_memory.search_corrections.call_count, 1)
+        self.assertEqual(self.mock_memory.search_knowledge.call_count, 1)
+        self.assertEqual(self.mock_memory.search_conversations.call_count, 1)
+
+    async def test_persist_does_not_block_response(self):
+        gate = threading.Event()
+
+        def slow_save(*args, **kwargs):
+            gate.wait(timeout=1.0)
+
+        self.mock_memory.save_exchange.side_effect = slow_save
+        self.mock_api.side_effect = [_text_response("The answer is 42.")]
+
+        started = time.perf_counter()
+        outcome = await self.agent.run_task("What is the answer?")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        gate.set()
+
+        self.assertEqual(outcome.reason, "done")
+        self.assertLess(elapsed_ms, 300.0)
+
+
+class TestGreetingFastPath(AgentTestBase):
+    """
+    Obvious greetings should bypass RAG retrieval and model calls so the agent
+    answers immediately instead of spending seconds searching memory first.
+    """
+
+    async def test_simple_greeting_returns_immediately(self):
+        outcome = await self.agent.run_task("hi")
+
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual(outcome.response, "hello")
+        self.assertEqual(self.agent.get_last_timings().get("persist"), 0.0)
+        self.assertEqual(self.mock_api.call_count, 0)
+        self.mock_memory.search_corrections.assert_not_called()
+        self.mock_memory.search_knowledge.assert_not_called()
+        self.mock_memory.search_conversations.assert_not_called()
 
 
 # ── Test 2: Tool call followed by final response ─────────────────────────────────
@@ -396,5 +455,3 @@ class TestCircuitBreaker(AgentTestBase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-

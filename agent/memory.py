@@ -175,7 +175,7 @@ class Memory:
         count = self.conversations.count()
         if count == 0:
             return []
-        fetch = min(20, count)
+        fetch = min(max(n, 8), count)
         try:
             results = self.conversations.query(
                 query_texts=[query],
@@ -248,7 +248,7 @@ class Memory:
         count = self.knowledge.count()
         if count == 0:
             return []
-        fetch = min(20, count)
+        fetch = min(max(n, 8), count)
         try:
             results = self.knowledge.query(
                 query_texts=[query],
