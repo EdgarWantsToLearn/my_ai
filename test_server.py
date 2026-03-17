@@ -1,4 +1,5 @@
-﻿from types import SimpleNamespace
+import asyncio
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -32,6 +33,14 @@ class FakeAgent:
 
     async def continue_with(self, user_text, on_tool_result=None, on_text_chunk=None):
         return SimpleNamespace(reason="done", response="thanks", was_streamed=False, question="")
+
+
+class SlowResetAgent(FakeAgent):
+    async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
+        await asyncio.sleep(0.5)
+        if on_text_chunk is not None:
+            on_text_chunk("late")
+        return SimpleNamespace(reason="done", response="should_not_arrive", was_streamed=False, question="")
 
 
 def _make_client():
@@ -72,6 +81,17 @@ def test_ws_reset_and_stats_commands():
             stats_frame = ws.receive_json()
             assert stats_frame["type"] == "stats"
             assert stats_frame["data"]["knowledge_chunks"] == 2
+
+
+def test_ws_reset_cancels_active_task_and_returns_info():
+    with patch.object(server, "CodingAgent", SlowResetAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_text('{"message":"slow"}')
+            ws.send_text('{"command":"reset"}')
+
+            frame = ws.receive_json()
+            assert frame["type"] == "info"
+            assert "reset" in frame["message"].lower()
 
 
 def test_ws_rejects_invalid_token_when_configured():

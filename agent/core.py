@@ -185,15 +185,18 @@ class CodingAgent:
             messages=self.history,
             tools=TOOL_SCHEMAS,
         )
+        response = _normalize_response(response)
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
 
         has_tool_calls = any(getattr(b, "type", "") == "tool_use" for b in response.content)
         if self._on_text_chunk and _stream_chunks:
             if not has_tool_calls:
-                # Simple response with no tools: replay the buffered chunks so
-                # the client still gets a natural token-by-token stream.
-                for chunk in _stream_chunks:
-                    self._on_text_chunk(chunk)
+                # Simple response with no tools: replay the buffered chunks.
+                # Strip any narration that slipped through (e.g. when the JSON
+                # extraction failed because the model used non-standard syntax).
+                full = _strip_tool_narration(_strip_xml_blocks("".join(_stream_chunks)))
+                if full:
+                    self._on_text_chunk(full)
             else:
                 # Any text alongside a tool call is preamble, not the answer.
                 # The actual answer comes from _continue() after tools execute.
@@ -253,14 +256,29 @@ class CodingAgent:
 
     async def _continue(self) -> ModelResponse:
         t_model0 = asyncio.get_running_loop().time()
+        # Buffer the stream exactly like chat() so that narration preamble before
+        # a raw JSON tool call is not sent to the terminal before we know whether
+        # there are tool calls in the response.  If the response has tool calls,
+        # we discard the buffered chunks (the real answer comes after tool execution).
+        # If there are no tool calls, we replay the clean chunks to the terminal.
+        _cont_chunks: list[str] = []
+        _cont_buf_cb = (lambda chunk: _cont_chunks.append(chunk)) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
-            on_text_chunk=self._on_text_chunk,
+            on_text_chunk=_cont_buf_cb,
             model=MODEL_FAST,
             system=self._build_system_prompt(),
             messages=self.history,
             tools=TOOL_SCHEMAS,
         )
+        response = _normalize_response(response)
+        has_tool_calls = any(getattr(b, "type", "") == "tool_use" for b in response.content)
+        if self._on_text_chunk and _cont_chunks:
+            if not has_tool_calls:
+                full = _strip_tool_narration(_strip_xml_blocks("".join(_cont_chunks)))
+                if full:
+                    self._on_text_chunk(full)
+            # else: discard — narration preamble before a tool call must not reach the user
         self._last_timings_ms["model_continue"] = round((asyncio.get_running_loop().time() - t_model0) * 1000.0, 1)
         self._last_ai_response = _extract_text(response)
         self.history.append({"role": "assistant", "content": response.content})
@@ -491,7 +509,12 @@ _TOOL_NARRATION_RE = re.compile(
     r"providing\s+a\s+json|"
     r"the\s+protocol\s+requires|"
     r"not\s+strictly\s+necessary\s+in\s+this\s+case|"
-    r"output\s+(?:the\s+)?(?:raw\s+)?json"
+    r"output\s+(?:the\s+)?(?:raw\s+)?json|"
+    # Patterns for the "Since the user's message is a simple greeting..." family
+    r"since\s+the\s+user.{0,80}(?:greeting|simple|casual|direct\s+answer)|"
+    r"i\s+can\s+provide\s+a\s+direct\s+answer\s+without\s+any\s+additional\s+steps|"
+    r"this\s+is\s+because\s+the\s+protocol|"
+    r"even\s+though\s+it.{0,30}not\s+strictly\s+necessary"
     r")[^\n]*\n?",
     re.IGNORECASE,
 )
@@ -1112,3 +1135,47 @@ def _extract_text(response: ModelResponse) -> str:
     raw = "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
     return _strip_xml_blocks(raw)
 
+
+def _normalize_response(response: ModelResponse) -> ModelResponse:
+    """
+    Convert raw JSON tool-call text into real tool_use blocks before the rest of
+    the agent pipeline sees it.
+
+    Some local models emit a valid tool call as plain text instead of returning
+    native tool blocks. If we leave that text untouched, the UI renders JSON.
+    """
+    tool_use_blocks = [block for block in response.content if getattr(block, "type", "") == "tool_use"]
+    if tool_use_blocks:
+        return response
+
+    raw_text = _extract_text(response)
+    if not raw_text:
+        return response
+
+    extra_tcs, clean_text = _extract_json_tool_calls(raw_text)
+    if not extra_tcs:
+        return response
+
+    blocks: list = []
+    clean_text = _strip_tool_narration(clean_text)
+    if clean_text:
+        blocks.append(TextBlock(type="text", text=clean_text))
+
+    for tc_dict in extra_tcs:
+        fn = tc_dict.get("function") or {}
+        args = fn.get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        blocks.append(
+            ToolUseBlock(
+                type="tool_use",
+                id=tc_dict.get("id") or f"tool_{uuid.uuid4().hex[:8]}",
+                name=fn.get("name", ""),
+                input=args if isinstance(args, dict) else {},
+            )
+        )
+
+    return ModelResponse(content=blocks, stop_reason="tool_use")

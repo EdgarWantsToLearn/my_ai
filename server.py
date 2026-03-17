@@ -129,6 +129,7 @@ app.add_middleware(
 # Sentinel value used to signal the queue drainer to stop.
 # Never serialised; only compared by identity.
 _STOP = object()
+_MAX_PENDING_FRAMES = 100
 
 logger = logging.getLogger("ai_agent.server")
 
@@ -248,15 +249,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # Per-message queue: decouples the sync callbacks (called inside the
             # agent's event-loop coroutines) from async websocket.send_text() calls.
             queue: asyncio.Queue = asyncio.Queue()
+            drop_output = False
 
             # â”€â”€ Streaming callbacks (sync; always invoked from the event loop) â”€
 
             def on_text_chunk(delta: str) -> None:
                 """Forward each streamed text delta to the client immediately."""
+                if drop_output:
+                    return
                 queue.put_nowait({"type": "text", "content": delta})
 
             def on_tool_result(name: str, result: dict) -> None:
                 """Forward tool execution results to the client."""
+                if drop_output:
+                    return
                 msg: dict = {
                     "type": "tool",
                     "name": name,
@@ -291,6 +297,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         )
 
                     if outcome.reason == "needs_input":
+                        if drop_output:
+                            return
                         needs_input = True
                         queue.put_nowait({
                             "type": "needs_input",
@@ -298,6 +306,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         })
 
                     elif outcome.reason == "circuit_breaker":
+                        if drop_output:
+                            return
                         needs_input = False
                         agent.reset()   # clear history as main.py does
                         queue.put_nowait({
@@ -313,6 +323,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
                     else:
                         # "done" or "limit_reached"
+                        if drop_output:
+                            return
                         needs_input = False
                         queue.put_nowait({
                             "type": "done",
@@ -375,8 +387,26 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     try:
                         f2 = json.loads(raw2)
                     except json.JSONDecodeError:
+                        if len(_pending) >= _MAX_PENDING_FRAMES:
+                            _pending.pop(0)
                         _pending.append(raw2)
                         continue
+                    if f2.get("command") == "reset":
+                        agent_task.cancel()
+                        drop_output = True
+                        try:
+                            await agent_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        needs_input = False
+                        _pending.clear()
+                        try:
+                            await websocket.send_text(
+                                json.dumps({"type": "info", "message": "Agent reset."})
+                            )
+                        except Exception:
+                            pass
+                        break
                     if f2.get("command") == "interrupt":
                         agent_task.cancel()
                         try:
@@ -386,6 +416,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         interrupted = True
                         break
                     else:
+                        if len(_pending) >= _MAX_PENDING_FRAMES:
+                            _pending.pop(0)
                         _pending.append(raw2)
             finally:
                 if not agent_task.done():
