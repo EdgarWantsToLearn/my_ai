@@ -129,6 +129,7 @@ app.add_middleware(
 # Sentinel value used to signal the queue drainer to stop.
 # Never serialised; only compared by identity.
 _STOP = object()
+_MAX_WS_RECV_FRAMES = 32
 _MAX_PENDING_FRAMES = 100
 
 logger = logging.getLogger("ai_agent.server")
@@ -182,7 +183,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     expected_token = WS_SHARED_TOKEN
-    supplied_token = websocket.headers.get("x-agent-token", "")
+    supplied_token = websocket.headers.get("x-agent-token", "") or websocket.query_params.get("token", "")
     if expected_token and supplied_token != expected_token:
         logger.warning("ws_rejected invalid_token origin=%s", origin)
         await websocket.close(code=1008, reason="Invalid authentication token")
@@ -198,16 +199,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     # One coroutine owns websocket.receive_text() for the lifetime of the
     # connection.  Everything else reads from ws_recv (an asyncio.Queue), so
     # cancelling a queue.get() is always safe and never races on the socket.
-    ws_recv: asyncio.Queue[str | None] = asyncio.Queue()
+    ws_recv: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_MAX_WS_RECV_FRAMES)
 
     async def ws_reader() -> None:
         try:
             while True:
-                ws_recv.put_nowait(await websocket.receive_text())
+                await ws_recv.put(await websocket.receive_text())
         except WebSocketDisconnect:
-            ws_recv.put_nowait(None)   # sentinel: connection closed
+            await ws_recv.put(None)   # sentinel: connection closed
         except Exception:
-            ws_recv.put_nowait(None)
+            await ws_recv.put(None)
 
     reader_task = asyncio.create_task(ws_reader())
 

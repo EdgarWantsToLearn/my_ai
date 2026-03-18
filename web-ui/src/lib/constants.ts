@@ -3,9 +3,19 @@ import {
 } from 'lucide-react'
 import type { ToolIcon } from '@/src/types'
 
+function appendWsToken(url: URL): string {
+  const token = process.env.NEXT_PUBLIC_WS_SHARED_TOKEN?.trim()
+  if (token) {
+    url.searchParams.set('token', token)
+  }
+  return url.toString()
+}
+
 export function resolveWsUrl(): string {
   const fromEnv = process.env.NEXT_PUBLIC_WS_URL?.trim()
-  if (fromEnv) return fromEnv   // explicit override (e.g. direct backend access)
+  if (fromEnv) {
+    return appendWsToken(new URL(fromEnv))   // explicit override (e.g. direct backend access)
+  }
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -16,13 +26,17 @@ export function resolveWsUrl(): string {
     // In local dev the Next.js app runs on :3000 while the backend defaults
     // to :8001. Point directly at the backend so the browser does not depend
     // on websocket proxy/rewrite behavior.
+    const wsUrl = new URL(`${protocol}//${window.location.host}/ws`)
     if (isLocalDev && window.location.port === '3000') {
-      return `${protocol}//${window.location.hostname}:8001/ws`
+      wsUrl.port = '8001'
     }
-
-    return `${protocol}//${window.location.host}/ws`
+    return appendWsToken(wsUrl)
   }
-  return 'ws://127.0.0.1:8001/ws'
+  return appendWsToken(new URL('ws://127.0.0.1:8001/ws'))
+}
+
+export function shouldReconnectWsClose(code: number): boolean {
+  return code !== 1008
 }
 
 export const TOOL_META: Record<string, { label: string; Icon: ToolIcon; accent: string }> = {

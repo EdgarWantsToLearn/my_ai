@@ -43,12 +43,16 @@ class SlowResetAgent(FakeAgent):
         return SimpleNamespace(reason="done", response="should_not_arrive", was_streamed=False, question="")
 
 
+async def _noop_warm_ollama():
+    return None
+
+
 def _make_client():
     return TestClient(server.app)
 
 
 def test_ws_done_flow():
-    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"message":"hello"}')
             frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
@@ -59,7 +63,7 @@ def test_ws_done_flow():
 
 
 def test_ws_needs_input_then_continue():
-    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"message":"need"}')
             first = ws.receive_json()
@@ -71,7 +75,7 @@ def test_ws_needs_input_then_continue():
 
 
 def test_ws_reset_and_stats_commands():
-    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"command":"reset"}')
             reset_frame = ws.receive_json()
@@ -84,7 +88,7 @@ def test_ws_reset_and_stats_commands():
 
 
 def test_ws_reset_cancels_active_task_and_returns_info():
-    with patch.object(server, "CodingAgent", SlowResetAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True):
+    with patch.object(server, "CodingAgent", SlowResetAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_text('{"message":"slow"}')
             ws.send_text('{"command":"reset"}')
@@ -95,10 +99,21 @@ def test_ws_reset_cancels_active_task_and_returns_info():
 
 
 def test_ws_rejects_invalid_token_when_configured():
-    with patch.object(server, "WS_SHARED_TOKEN", "secret-token"):
+    with patch.object(server, "WS_SHARED_TOKEN", "secret-token"), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client() as client:
             try:
                 with client.websocket_connect("/ws"):
                     raise AssertionError("Expected websocket handshake to fail")
             except Exception:
                 pass
+
+
+def test_ws_accepts_query_token_when_configured():
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "WS_SHARED_TOKEN", "secret-token"), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws?token=secret-token") as ws:
+            ws.send_text('{"message":"hello"}')
+            frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+
+    assert frames[0]["type"] == "text"
+    assert frames[1]["type"] == "tool"
+    assert frames[2]["type"] == "done"

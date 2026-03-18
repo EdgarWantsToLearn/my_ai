@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { resolveWsUrl } from '@/src/lib/constants'
+import { resolveWsUrl, shouldReconnectWsClose } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
 import type { Msg, AgentStatus, WsStatus, WsTelemetry } from '@/src/types'
 
@@ -88,13 +88,23 @@ export function useAgent() {
         console.info('[ws] connected', { elapsedMs, retriesUsed, url: wsUrl })
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event: CloseEvent) => {
         wsRef.current = null
         clearReconnectTimer()
 
         if (manualCloseRef.current) {
           setWsStatus('disconnected')
           console.warn('[ws] disconnected (manual close)', { url: wsUrl })
+          return
+        }
+
+        if (!shouldReconnectWsClose(event.code)) {
+          setWsStatus('disconnected')
+          console.error('[ws] disconnected (policy violation)', {
+            code: event.code,
+            reason: event.reason,
+            url: wsUrl,
+          })
           return
         }
 
