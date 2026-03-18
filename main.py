@@ -12,7 +12,7 @@ from rich.prompt import Prompt
 from agent.core import CodingAgent
 from agent.memory import Memory
 from config import AI_NAME, MAX_AUTONOMOUS_STEPS
-from ingest import ingest_file, ingest_url, _SUPPORTED_EXTS
+from ingest import ingest_file, ingest_url, _SUPPORTED_EXTS, _iter_supported_files
 
 # Number of results to show when searching for chunks to forget.
 _FORGET_SHOW = 5
@@ -60,22 +60,22 @@ def handle_learn(arg: str, memory: Memory):
         return
 
     target = arg.strip()
+    failures = 0
 
     if target.startswith("http://") or target.startswith("https://"):
-        ingest_url(target, memory)
+        if not ingest_url(target, memory):
+            failures += 1
     elif os.path.isdir(target):
-        files = [
-            os.path.join(target, f)
-            for f in os.listdir(target)
-            if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
-        ]
+        files = _iter_supported_files(target, recursive=True)
         if not files:
             console.print(f"[yellow]No supported files found in {target}[/yellow]")
             return
         for path in sorted(files):
-            ingest_file(path, memory)
+            if not ingest_file(path, memory):
+                failures += 1
     elif os.path.isfile(target):
-        ingest_file(target, memory)
+        if not ingest_file(target, memory):
+            failures += 1
     else:
         console.print(f"[red]Not found:[/red] {target}")
         return
@@ -86,6 +86,8 @@ def handle_learn(arg: str, memory: Memory):
         f"{stats['knowledge_chunks']} knowledge chunks | "
         f"{stats['corrections']} corrections[/dim]"
     )
+    if failures:
+        console.print(f"[yellow]{failures} item(s) failed to ingest.[/yellow]")
 
 
 def handle_forget(keyword: str, memory: Memory):

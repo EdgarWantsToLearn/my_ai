@@ -81,9 +81,9 @@ class Memory:
 
         If the stored embedding-function config conflicts with self.ef (e.g. the
         collection was previously built with DefaultEmbeddingFunction / MiniLM and
-        we are now switching to OllamaEmbeddingFunction), the collection is deleted
-        and recreated empty.  Existing embeddings in the old vector space are not
-        meaningful in the new space anyway, so dropping them is correct.
+        we are now switching to OllamaEmbeddingFunction), we refuse to auto-delete
+        the existing collection.  That avoids silent data loss; the user must back
+        up or rebuild the knowledge base explicitly before continuing.
         """
         try:
             return self.client.get_or_create_collection(
@@ -95,15 +95,15 @@ class Memory:
                 raise
             import logging
             logging.getLogger("ai_agent.memory").warning(
-                "Embedding function changed — dropping and rebuilding '%s' collection. "
-                "Re-run ingest.py to reload your knowledge base.",
+                "Embedding function changed for '%s' collection. "
+                "Refusing to auto-delete data; re-run ingest.py after backing up "
+                "or migrating the existing knowledge base.",
                 name,
             )
-            self.client.delete_collection(name)
-            return self.client.create_collection(
-                name=name,
-                embedding_function=self.ef,
-            )
+            raise RuntimeError(
+                f"Embedding function conflict for '{name}'. Back up or rebuild data/chroma_db "
+                "before starting the agent with a new embedding backend."
+            ) from exc
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
@@ -172,10 +172,7 @@ class Memory:
         self._last_exchange_id = ""
 
     def search_conversations(self, query: str, n: int = 3) -> list[str]:
-        count = self.conversations.count()
-        if count == 0:
-            return []
-        fetch = min(max(n, 8), count)
+        fetch = max(n, 8)
         try:
             results = self.conversations.query(
                 query_texts=[query],
@@ -216,7 +213,7 @@ class Memory:
 
     def is_document_known(self, content_hash: str) -> bool:
         """Return True if a document with this MD5 hash is already in the knowledge base."""
-        if not content_hash or self.knowledge.count() == 0:
+        if not content_hash:
             return False
         results = self.knowledge.get(where={"content_hash": content_hash})
         return len(results["ids"]) > 0
@@ -227,7 +224,7 @@ class Memory:
 
     def is_chunk_known(self, chunk_hash: str) -> bool:
         """Return True if a chunk with this MD5 hash is already in the knowledge base."""
-        if not chunk_hash or self.knowledge.count() == 0:
+        if not chunk_hash:
             return False
         results = self.knowledge.get(where={"content_hash": chunk_hash})
         return len(results["ids"]) > 0
@@ -244,11 +241,26 @@ class Memory:
             }],
         )
 
+    def add_chunks(self, texts: list[str], source: str, chunk_indices: list[int]):
+        """Add multiple chunks in one Chroma write."""
+        if not texts:
+            return
+        timestamp = datetime.now().isoformat()
+        self.knowledge.add(
+            documents=texts,
+            ids=[str(uuid.uuid4()) for _ in texts],
+            metadatas=[
+                {
+                    "source": source,
+                    "chunk": chunk_index,
+                    "timestamp": timestamp,
+                }
+                for chunk_index in chunk_indices
+            ],
+        )
+
     def search_knowledge(self, query: str, n: int = 3) -> list[str]:
-        count = self.knowledge.count()
-        if count == 0:
-            return []
-        fetch = min(max(n, 8), count)
+        fetch = max(n, 8)
         try:
             results = self.knowledge.query(
                 query_texts=[query],
@@ -292,10 +304,7 @@ class Memory:
 
     def search_corrections(self, query: str, n: int = 2) -> list[str]:
         """Search corrections — always called first, highest priority."""
-        count = self.corrections.count()
-        if count == 0:
-            return []
-        fetch = min(20, count)
+        fetch = max(n, 20)
         try:
             results = self.corrections.query(
                 query_texts=[query],
@@ -345,8 +354,6 @@ class Memory:
           squared_L2 = 2 * (1 - cosine_similarity)
           threshold=0.10  →  cosine_similarity ≥ 0.95  (near-duplicate)
         """
-        if self.knowledge.count() == 0:
-            return None
         results = self.knowledge.query(
             query_texts=[text],
             n_results=1,
@@ -356,6 +363,32 @@ class Memory:
             return None
         distance = results["distances"][0][0]
         return results["ids"][0][0] if distance < threshold else None
+
+    def find_similar_chunks(
+        self,
+        texts: list[str],
+        threshold: float = _NEAR_DUPLICATE_THRESHOLD,
+    ) -> list[str | None]:
+        """Batch variant of find_similar_chunk()."""
+        if not texts:
+            return []
+        results = self.knowledge.query(
+            query_texts=texts,
+            n_results=1,
+            include=["distances"],
+        )
+        ids = results.get("ids", [])
+        distances = results.get("distances", [])
+        matches: list[str | None] = []
+        for i, _text in enumerate(texts):
+            if i >= len(ids) or not ids[i]:
+                matches.append(None)
+                continue
+            if i >= len(distances) or not distances[i]:
+                matches.append(None)
+                continue
+            matches.append(ids[i][0] if distances[i][0] < threshold else None)
+        return matches
 
     def update_chunk_timestamp(self, chunk_id: str):
         """
@@ -370,6 +403,27 @@ class Memory:
         meta = result["metadatas"][0]
         meta["timestamp"] = datetime.now().isoformat()
         self.knowledge.update(ids=[chunk_id], metadatas=[meta])
+
+    def update_chunk_timestamps(self, chunk_ids: list[str]):
+        """Refresh timestamps for multiple existing knowledge chunks."""
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        if not unique_ids:
+            return
+        result = self.knowledge.get(ids=unique_ids, include=["metadatas"])
+        if not result["ids"]:
+            return
+        timestamp = datetime.now().isoformat()
+        metadatas = []
+        ids = []
+        for chunk_id, meta in zip(result["ids"], result["metadatas"]):
+            if not meta:
+                continue
+            meta = dict(meta)
+            meta["timestamp"] = timestamp
+            ids.append(chunk_id)
+            metadatas.append(meta)
+        if ids:
+            self.knowledge.update(ids=ids, metadatas=metadatas)
 
     # ── Summarisation ──────────────────────────────────────────────────────────
 

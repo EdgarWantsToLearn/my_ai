@@ -18,6 +18,7 @@ import os
 import re
 import csv
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from pypdf import PdfReader
 from bs4 import BeautifulSoup
 from agent.memory import Memory
@@ -73,9 +74,27 @@ def read_json(path: str) -> str:
 def read_csv(path: str) -> str:
     rows = []
     with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            rows.append(" | ".join(f"{k}: {v}" for k, v in row.items()))
+        reader = [row for row in csv.reader(f) if row]
+
+    if not reader:
+        return ""
+
+    first_row = [cell.strip() for cell in reader[0]]
+    looks_like_header = len(reader) >= 2 and (
+        all(cell == cell.lower() for cell in first_row)
+        or all(cell == cell.title() for cell in first_row)
+    )
+
+    if looks_like_header:
+        headers = first_row
+        for raw_row in reader[1:]:
+            row = [cell.strip() for cell in raw_row]
+            padded = row + [""] * max(0, len(headers) - len(row))
+            rows.append(" | ".join(f"{header}: {value}" for header, value in zip(headers, padded)))
+    else:
+        for raw_row in reader:
+            row = [cell.strip() for cell in raw_row]
+            rows.append(" | ".join(f"col{index}: {value}" for index, value in enumerate(row, 1)))
     return "\n".join(rows)
 
 
@@ -110,6 +129,29 @@ def read_url(url: str) -> tuple[str, str]:
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
     return text, title
+
+
+def _read_supported_file(path: str) -> tuple[str, str]:
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return path, read_pdf(path)
+    if ext in (".txt", ".py", ".md", ".json"):
+        return path, read_txt(path)
+    if ext == ".csv":
+        return path, read_csv(path)
+    if ext == ".html":
+        return path, read_html(path)
+    raise ValueError(f"Unsupported format: {path}")
+
+
+def _read_supported_files_parallel(paths: list[str]) -> list[tuple[str, str]]:
+    if not paths:
+        return []
+    if len(paths) == 1:
+        return [_read_supported_file(paths[0])]
+    max_workers = min(8, len(paths))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        return list(executor.map(_read_supported_file, paths))
 
 
 # ── Chunking ───────────────────────────────────────────────────────────────────
@@ -150,16 +192,60 @@ def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int,
 
     Returns (added, skipped) counts.
     """
+    if not chunks:
+        return 0, 0
+
+    if hasattr(memory, "find_similar_chunks"):
+        existing_ids = memory.find_similar_chunks(chunks)
+    else:
+        existing_ids = [memory.find_similar_chunk(chunk) for chunk in chunks]
+
     added = skipped = 0
-    for i, chunk in enumerate(chunks):
-        existing_id = memory.find_similar_chunk(chunk)
+    new_chunks: list[str] = []
+    new_indices: list[int] = []
+    duplicate_ids: list[str] = []
+
+    for i, (chunk, existing_id) in enumerate(zip(chunks, existing_ids)):
         if existing_id is not None:
-            memory.update_chunk_timestamp(existing_id)
+            duplicate_ids.append(existing_id)
             skipped += 1
         else:
-            memory.add_chunk(chunk, source=source, chunk_index=i)
+            new_chunks.append(chunk)
+            new_indices.append(i)
             added += 1
+
+    if duplicate_ids:
+        if hasattr(memory, "update_chunk_timestamps"):
+            memory.update_chunk_timestamps(duplicate_ids)
+        else:
+            for chunk_id in dict.fromkeys(duplicate_ids):
+                memory.update_chunk_timestamp(chunk_id)
+
+    if new_chunks:
+        if hasattr(memory, "add_chunks"):
+            memory.add_chunks(new_chunks, source=source, chunk_indices=new_indices)
+        else:
+            for chunk, chunk_index in zip(new_chunks, new_indices):
+                memory.add_chunk(chunk, source=source, chunk_index=chunk_index)
     return added, skipped
+
+
+def _iter_supported_files(folder: str, recursive: bool = False) -> list[str]:
+    if recursive:
+        found: list[str] = []
+        for root, dirs, files in os.walk(folder):
+            dirs.sort()
+            for name in sorted(files):
+                path = os.path.join(root, name)
+                if os.path.splitext(name)[1].lower() in _SUPPORTED_EXTS:
+                    found.append(path)
+        return found
+    return sorted(
+        os.path.join(folder, name)
+        for name in os.listdir(folder)
+        if os.path.splitext(name)[1].lower() in _SUPPORTED_EXTS
+        and os.path.isfile(os.path.join(folder, name))
+    )
 
 
 def _report(label: str, added: int, skipped: int):
@@ -199,9 +285,11 @@ def ingest_file(path: str, memory: Memory):
         chunks = _chunk_text(text)
         added, skipped = _ingest_chunks(chunks, source=name, memory=memory)
         _report(name, added, skipped)
+        return True
 
     except Exception as e:
         console.print(f"[red]ERR[/red]  {name}: {e}")
+        return False
 
 
 def ingest_url(url: str, memory: Memory):
@@ -215,60 +303,59 @@ def ingest_url(url: str, memory: Memory):
         chunks = _chunk_text(text)
         added, skipped = _ingest_chunks(chunks, source=title, memory=memory)
         _report(title, added, skipped)
+        return True
 
     except requests.exceptions.ConnectionError:
         console.print(f"[red]ERR[/red]  Cannot connect to {url}")
+        return False
     except requests.exceptions.HTTPError as e:
         console.print(f"[red]ERR[/red]  HTTP error {e}")
+        return False
     except Exception as e:
         console.print(f"[red]ERR[/red]  {url}: {e}")
+        return False
 
 
 # ── Folder ingestion via LlamaIndex SimpleDirectoryReader ─────────────────────
 
 def _ingest_folder_with_reader(folder: str, memory: Memory):
     """
-    Ingest a folder using LlamaIndex SimpleDirectoryReader + SentenceSplitter.
-    CSV files are handled separately with the custom dict-style reader so that
-    row-level key:value formatting is preserved for semantic search.
+    Ingest a folder using the local readers + SentenceSplitter.
+    Files are read in parallel, then chunked and ingested source-by-source.
     """
     from collections import defaultdict
 
-    li_exts = [".txt", ".pdf", ".py", ".md", ".json", ".html"]
-    csv_files = sorted(
-        os.path.join(folder, f)
-        for f in os.listdir(folder)
-        if os.path.splitext(f)[1].lower() == ".csv"
-    )
+    all_files = _iter_supported_files(folder, recursive=True)
+    if not all_files:
+        console.print(f"[yellow]No supported files found in {folder}[/yellow]")
+        return 0
 
-    # Load all non-CSV files through SimpleDirectoryReader
-    try:
-        reader = SimpleDirectoryReader(
-            input_dir=folder,
-            required_exts=li_exts,
-            recursive=False,
+    docs = []
+    for path, text in _read_supported_files_parallel(all_files):
+        if not text.strip():
+            continue
+        docs.append(
+            _LIDocument(
+                text=text,
+                extra_info={
+                    "file_path": path,
+                    "file_name": os.path.relpath(path, folder),
+                },
+            )
         )
-        docs = reader.load_data()
-    except ValueError:
-        docs = []  # no files matching extensions found
 
     if docs:
         splitter = SentenceSplitter(chunk_size=512, chunk_overlap=64)
         nodes = splitter.get_nodes_from_documents(docs)
         by_source: dict[str, list[str]] = defaultdict(list)
         for node in nodes:
-            src = node.metadata.get("file_name", "unknown")
+            src = node.metadata.get("file_path") or node.metadata.get("file_name") or "unknown"
+            src = os.path.relpath(src, folder) if os.path.isabs(src) else src
             by_source[src].append(node.get_content())
         for src, chunks in by_source.items():
             added, skipped = _ingest_chunks(chunks, source=src, memory=memory)
             _report(src, added, skipped)
-
-    # Process CSV files with the custom reader
-    for csv_path in csv_files:
-        ingest_file(csv_path, memory)
-
-    if not docs and not csv_files:
-        console.print(f"[yellow]No supported files found in {folder}[/yellow]")
+    return 0
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -285,30 +372,30 @@ def main():
 
     target = sys.argv[1]
     memory = Memory()
+    failures = 0
 
     # URL
     if target.startswith("http://") or target.startswith("https://"):
-        ingest_url(target, memory)
+        if not ingest_url(target, memory):
+            failures += 1
 
     # Folder
     elif os.path.isdir(target):
         if _LI_READER_AVAILABLE:
-            _ingest_folder_with_reader(target, memory)
+            failures += _ingest_folder_with_reader(target, memory)
         else:
-            files = [
-                os.path.join(target, f)
-                for f in os.listdir(target)
-                if os.path.splitext(f)[1].lower() in _SUPPORTED_EXTS
-            ]
+            files = _iter_supported_files(target, recursive=True)
             if not files:
                 console.print(f"[yellow]No supported files found in {target}[/yellow]")
                 return
             for path in sorted(files):
-                ingest_file(path, memory)
+                if not ingest_file(path, memory):
+                    failures += 1
 
     # Single file
     elif os.path.isfile(target):
-        ingest_file(target, memory)
+        if not ingest_file(target, memory):
+            failures += 1
 
     else:
         console.print(f"[red]Not found:[/red] {target}")
@@ -320,6 +407,8 @@ def main():
         f"{stats['knowledge_chunks']} knowledge chunks | "
         f"{stats['corrections']} corrections[/dim]"
     )
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

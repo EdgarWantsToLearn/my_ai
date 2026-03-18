@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -86,8 +87,8 @@ class TestEmbeddingFunctionUnit(unittest.TestCase):
 
     def test_open_collection_migration(self):
         """
-        _open_collection() must silently recover from an EF conflict by
-        deleting the old collection and creating a fresh one.
+        _open_collection() must refuse to auto-delete a collection when the
+        embedding function changes.
         """
         if not OLLAMA_PKG_AVAILABLE:
             self.skipTest("ollama package not installed")
@@ -101,12 +102,25 @@ class TestEmbeddingFunctionUnit(unittest.TestCase):
             embedding_function=embedding_functions.DefaultEmbeddingFunction(),
         )
 
-        # Now open Memory with OllamaEmbeddingFunction — should migrate gracefully.
-        # We patch the Ollama URL so Memory.__init__ doesn't need a live server
-        # just to instantiate the EF object.
-        mem = _make_memory(self.tmp)
-        # Collection was recreated — it should exist and be empty.
-        self.assertEqual(mem.knowledge.count(), 0)
+        # Opening Memory with a different embedding backend should now raise
+        # instead of deleting the existing collection automatically.
+        with self.assertRaises(RuntimeError):
+            _make_memory(self.tmp)
+
+    def test_open_collection_conflict_refuses_auto_delete(self):
+        import agent.memory as memory_mod
+
+        mem = memory_mod.Memory.__new__(memory_mod.Memory)
+        fake_client = MagicMock()
+        fake_client.get_or_create_collection.side_effect = ValueError("Embedding function conflict")
+        mem.client = fake_client
+        mem.ef = object()
+
+        with self.assertRaises(RuntimeError):
+            mem._open_collection("knowledge")
+
+        fake_client.delete_collection.assert_not_called()
+        fake_client.create_collection.assert_not_called()
 
 
 class TestEmbeddingFunctionIntegration(unittest.TestCase):
@@ -282,6 +296,164 @@ class TestIngestFolderUnit(unittest.TestCase):
             self.skipTest("llama-index-core not installed")
         self.assertTrue(ingest._LI_READER_AVAILABLE)
 
+    def test_iter_supported_files_recurses_into_subfolders(self):
+        import ingest
+
+        root = tempfile.mkdtemp(prefix="ingest_recursive_")
+        nested = os.path.join(root, "nested")
+        os.makedirs(nested, exist_ok=True)
+        try:
+            with open(os.path.join(root, "top.txt"), "w", encoding="utf-8") as f:
+                f.write("root")
+            with open(os.path.join(nested, "deep.txt"), "w", encoding="utf-8") as f:
+                f.write("nested")
+
+            recursive = ingest._iter_supported_files(root, recursive=True)
+            flat = ingest._iter_supported_files(root, recursive=False)
+
+            self.assertIn(os.path.join(root, "top.txt"), recursive)
+            self.assertIn(os.path.join(nested, "deep.txt"), recursive)
+            self.assertIn(os.path.join(root, "top.txt"), flat)
+            self.assertNotIn(os.path.join(nested, "deep.txt"), flat)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_parallel_file_reader_returns_all_files(self):
+        import ingest
+
+        root = tempfile.mkdtemp(prefix="ingest_reader_")
+        try:
+            with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("alpha")
+            with open(os.path.join(root, "b.csv"), "w", encoding="utf-8") as f:
+                f.write("name,role\nAlice,engineer\n")
+
+            results = ingest._read_supported_files_parallel(ingest._iter_supported_files(root, recursive=True))
+            self.assertEqual(len(results), 2)
+            paths = [path for path, _text in results]
+            self.assertIn(os.path.join(root, "a.txt"), paths)
+            self.assertIn(os.path.join(root, "b.csv"), paths)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_parallel_file_reader_is_faster_than_scalar_path(self):
+        import ingest
+
+        root = tempfile.mkdtemp(prefix="ingest_reader_perf_")
+        try:
+            nested = os.path.join(root, "nested")
+            os.makedirs(nested, exist_ok=True)
+            for idx in range(160):
+                with open(os.path.join(root, f"top_{idx}.txt"), "w", encoding="utf-8") as f:
+                    f.write("alpha beta gamma\n" * 5)
+                with open(os.path.join(nested, f"deep_{idx}.txt"), "w", encoding="utf-8") as f:
+                    f.write("delta epsilon zeta\n" * 5)
+
+            files = ingest._iter_supported_files(root, recursive=True)
+
+            def slow_read(path: str):
+                time.sleep(0.002)
+                return path, "content"
+
+            def sequential():
+                return [slow_read(path) for path in files]
+
+            with patch.object(ingest, "_read_supported_file", side_effect=slow_read):
+                parallel_started = time.perf_counter()
+                parallel_results = ingest._read_supported_files_parallel(files)
+                parallel_ms = (time.perf_counter() - parallel_started) * 1000.0
+
+            sequential_started = time.perf_counter()
+            sequential_results = sequential()
+            sequential_ms = (time.perf_counter() - sequential_started) * 1000.0
+
+            self.assertEqual(len(parallel_results), len(sequential_results))
+            self.assertLess(parallel_ms * 2, sequential_ms)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_search_helpers_do_not_require_count(self):
+        import agent.memory as memory_mod
+
+        mem = memory_mod.Memory.__new__(memory_mod.Memory)
+        mem.knowledge = MagicMock()
+        mem.corrections = MagicMock()
+        mem.knowledge.count.side_effect = AssertionError("count should not be called")
+        mem.corrections.count.side_effect = AssertionError("count should not be called")
+        mem.knowledge.query.return_value = {
+            "documents": [["knowledge hit"]],
+            "distances": [[0.0]],
+            "metadatas": [[{"timestamp": "2024-01-01T00:00:00"}]],
+            "ids": [["k1"]],
+        }
+        mem.corrections.query.return_value = {
+            "documents": [["correction hit"]],
+            "distances": [[0.0]],
+            "metadatas": [[{"timestamp": "2024-01-01T00:00:00"}]],
+        }
+        mem.knowledge.get.return_value = {"ids": ["k1"]}
+
+        self.assertEqual(mem.find_similar_chunk("needle"), "k1")
+        self.assertTrue(mem.is_chunk_known("hash"))
+        self.assertEqual(mem.search_knowledge("needle"), ["knowledge hit"])
+        self.assertEqual(mem.search_corrections("needle"), ["correction hit"])
+
+    def test_batched_ingest_uses_batched_memory_methods(self):
+        import ingest
+
+        mem = MagicMock()
+        mem.find_similar_chunks.return_value = [None, "dup-id", None]
+
+        added, skipped = ingest._ingest_chunks(
+            ["alpha", "beta", "gamma"],
+            source="source.txt",
+            memory=mem,
+        )
+
+        self.assertEqual((added, skipped), (2, 1))
+        mem.find_similar_chunks.assert_called_once()
+        mem.update_chunk_timestamps.assert_called_once_with(["dup-id"])
+        mem.add_chunks.assert_called_once_with(["alpha", "gamma"], source="source.txt", chunk_indices=[0, 2])
+
+    def test_batched_ingest_is_faster_than_scalar_path(self):
+        import ingest
+
+        chunks = [f"chunk {i}" for i in range(80)]
+
+        class BatchedMemory:
+            def find_similar_chunks(self, texts):
+                time.sleep(0.002)
+                return [None] * len(texts)
+
+            def update_chunk_timestamps(self, chunk_ids):
+                time.sleep(0.002)
+
+            def add_chunks(self, texts, source, chunk_indices):
+                time.sleep(0.002)
+
+        class ScalarMemory:
+            def find_similar_chunk(self, text):
+                time.sleep(0.001)
+                return None
+
+            def update_chunk_timestamp(self, chunk_id):
+                time.sleep(0.001)
+
+            def add_chunk(self, text, source, chunk_index):
+                time.sleep(0.001)
+
+        batched_started = time.perf_counter()
+        batched_result = ingest._ingest_chunks(chunks, source="source.txt", memory=BatchedMemory())
+        batched_ms = (time.perf_counter() - batched_started) * 1000.0
+
+        scalar_started = time.perf_counter()
+        scalar_result = ingest._ingest_chunks(chunks, source="source.txt", memory=ScalarMemory())
+        scalar_ms = (time.perf_counter() - scalar_started) * 1000.0
+
+        self.assertEqual(batched_result, (80, 0))
+        self.assertEqual(scalar_result, (80, 0))
+        self.assertLess(batched_ms * 5, scalar_ms)
+
 
 class TestIngestFolderIntegration(unittest.TestCase):
     """Integration tests requiring Ollama."""
@@ -446,12 +618,50 @@ class TestIngestJsonUnit(unittest.TestCase):
         path = self._write_json("mock.json", _JSON_FLAT)
 
         mock_mem = MagicMock()
-        mock_mem.find_similar_chunk.return_value = None  # no duplicates
-        mock_mem.add_chunk.return_value = None
+        mock_mem.find_similar_chunks.side_effect = lambda chunks: [None] * len(chunks)
+        mock_mem.add_chunks.return_value = None
 
         # Should complete without raising.
         ingest.ingest_file(path, mock_mem)
-        self.assertTrue(mock_mem.add_chunk.called, "add_chunk was never called")
+        self.assertTrue(mock_mem.add_chunks.called, "add_chunks was never called")
+
+    def test_ingest_file_returns_false_on_reader_failure(self):
+        import ingest
+        path = self._write_json("boom.json", _JSON_FLAT)
+
+        with patch.object(ingest, "read_txt", side_effect=RuntimeError("boom")):
+            ok = ingest.ingest_file(path, MagicMock())
+
+        self.assertFalse(ok)
+
+
+class TestCsvReadUnit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="csv_unit_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_csv(self, name: str, content: str) -> str:
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        return path
+
+    def test_read_csv_with_header(self):
+        import ingest
+        path = self._write_csv("header.csv", "name,role\nAlice,engineer\nBob,manager\n")
+        text = ingest.read_csv(path)
+        self.assertIn("name: Alice", text)
+        self.assertIn("role: manager", text)
+
+    def test_read_csv_without_header_preserves_first_row(self):
+        import ingest
+        path = self._write_csv("no_header.csv", "Alice,engineer\nBob,manager\n")
+        text = ingest.read_csv(path)
+        self.assertIn("Alice", text)
+        self.assertIn("Bob", text)
+        self.assertIn("col1:", text)
 
 
 class TestIngestJsonIntegration(unittest.TestCase):
