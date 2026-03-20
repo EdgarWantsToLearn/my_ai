@@ -15,6 +15,26 @@ function Start-CmdWindow {
   Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', "title $Title && $Command" -PassThru
 }
 
+function Start-WindowsTerminalWindow {
+  param(
+    [array]$Tabs
+  )
+
+  $tabCommands = foreach ($tab in $Tabs) {
+    $title = $tab.Title.Replace('"', '""')
+    $command = $tab.Command.Replace('"', '""')
+    $startingDirectory = $tab.StartingDirectory.Replace('"', '""')
+    "new-tab --title `"$title`" -d `"$startingDirectory`" cmd.exe /k `"$command`""
+  }
+
+  $argumentList = $tabCommands -join ' ; '
+  try {
+    return Start-Process -FilePath 'wt.exe' -ArgumentList $argumentList -PassThru
+  } catch {
+    return $null
+  }
+}
+
 function Stop-ProcessTree {
   param([System.Diagnostics.Process]$Process)
 
@@ -68,23 +88,36 @@ try {
   & docker run -d --name my_ai_chroma --rm -p 8000:8000 -v "${dockerPath}:/data" chromadb/chroma:latest | Out-Null
 
   $backendCommand = 'uvicorn server:app --host 0.0.0.0 --port 8001 --reload'
-  $frontendCommand = 'cd /d web-ui && npm run dev'
-  $adminCommand = 'cd /d chromadb-admin && npm run dev'
+  $frontendCommand = 'npm run dev'
+  $adminCommand = 'npm run dev'
   $chromaLogsCommand = 'docker logs -f my_ai_chroma'
 
-  Write-Host '[1/4] Starting backend (uvicorn server:app)...'
-  $script:childProcesses += Start-CmdWindow -Title 'AI Backend' -Command $backendCommand
+  Write-Host '[1/4] Starting backend, frontend, Chroma logs, and admin UI in Windows Terminal...'
+  $terminalTabs = @(
+    @{ Title = 'AI Backend'; Command = $backendCommand; StartingDirectory = $root },
+    @{ Title = 'AI Frontend'; Command = $frontendCommand; StartingDirectory = (Join-Path $root 'web-ui') },
+    @{ Title = 'Chroma Server'; Command = $chromaLogsCommand; StartingDirectory = $root },
+    @{ Title = 'Chroma Admin'; Command = $adminCommand; StartingDirectory = (Join-Path $root 'chromadb-admin') }
+  )
+  $terminalProcess = Start-WindowsTerminalWindow -Tabs $terminalTabs
+  if ($terminalProcess) {
+    $script:childProcesses += $terminalProcess
+  } else {
+    Write-Host '[warn] Windows Terminal was not available; falling back to separate cmd windows.'
+    Write-Host '[1/4] Starting backend (uvicorn server:app)...'
+    $script:childProcesses += Start-CmdWindow -Title 'AI Backend' -Command $backendCommand
 
-  Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 2
 
-  Write-Host '[2/4] Starting frontend (npm run dev)...'
-  $script:childProcesses += Start-CmdWindow -Title 'AI Frontend' -Command $frontendCommand
+    Write-Host '[2/4] Starting frontend (npm run dev)...'
+    $script:childProcesses += Start-CmdWindow -Title 'AI Frontend' -Command $frontendCommand
 
-  Write-Host '[3/4] Starting Chroma server logs...'
-  $script:childProcesses += Start-CmdWindow -Title 'Chroma Server' -Command $chromaLogsCommand
+    Write-Host '[3/4] Starting Chroma server logs...'
+    $script:childProcesses += Start-CmdWindow -Title 'Chroma Server' -Command $chromaLogsCommand
 
-  Write-Host '[4/4] Starting Chroma admin UI (Next.js)...'
-  $script:childProcesses += Start-CmdWindow -Title 'Chroma Admin' -Command $adminCommand
+    Write-Host '[4/4] Starting Chroma admin UI (Next.js)...'
+    $script:childProcesses += Start-CmdWindow -Title 'Chroma Admin' -Command $adminCommand
+  }
 
   Write-Host ''
   Write-Host 'All services are starting.'
