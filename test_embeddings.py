@@ -87,25 +87,27 @@ class TestEmbeddingFunctionUnit(unittest.TestCase):
 
     def test_open_collection_migration(self):
         """
-        _open_collection() must refuse to auto-delete a collection when the
-        embedding function changes.
+        Memory should fall back to the persisted/default embedding function when
+        it opens a restored collection that was created that way.
         """
         if not OLLAMA_PKG_AVAILABLE:
             self.skipTest("ollama package not installed")
-        import chromadb
+        import agent.memory as memory_mod
+        from chromadb.utils.embedding_functions.ollama_embedding_function import (
+            OllamaEmbeddingFunction,
+        )
         from chromadb.utils import embedding_functions
 
-        # Create a collection with the DefaultEmbeddingFunction.
-        client = chromadb.PersistentClient(path=self.tmp)
-        client.get_or_create_collection(
-            name="knowledge",
-            embedding_function=embedding_functions.DefaultEmbeddingFunction(),
-        )
+        # Seed the store with the default embedding backend so the restored
+        # database layout matches the backup we just reloaded.
+        with patch.object(memory_mod, "_OLLAMA_EF_AVAILABLE", False):
+            seeded = memory_mod.Memory(persist_dir=self.tmp)
+            seeded.add_chunk("seed text", source="seed", chunk_index=0)
 
-        # Opening Memory with a different embedding backend should now raise
-        # instead of deleting the existing collection automatically.
-        with self.assertRaises(RuntimeError):
-            _make_memory(self.tmp)
+        reopened = _make_memory(self.tmp)
+        self.assertIsInstance(reopened.ef, embedding_functions.DefaultEmbeddingFunction)
+        self.assertNotIsInstance(reopened.ef, OllamaEmbeddingFunction)
+        self.assertGreater(reopened.knowledge.count(), 0)
 
     def test_open_collection_conflict_refuses_auto_delete(self):
         import agent.memory as memory_mod

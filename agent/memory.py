@@ -15,9 +15,11 @@ import uuid
 try:
     import chromadb
     from chromadb.utils import embedding_functions
+    from chromadb.config import Settings
 except ImportError:  # pragma: no cover - exercised in CI environments without chromadb
     chromadb = None
     embedding_functions = None
+    Settings = None
 
 try:
     from chromadb.utils.embedding_functions.ollama_embedding_function import (
@@ -40,10 +42,11 @@ _SUMMARY_A_WORDS = 100
 # Applies to nomic-embed-text, mxbai-embed-large, and all-MiniLM-L6-v2.
 #
 # ⚠  MIGRATION NOTE: existing ChromaDB vectors were built with all-MiniLM-L6-v2
-#    (DefaultEmbeddingFunction).  After switching to nomic-embed-text, delete
-#    data/chroma_db/ and re-run ingest.py to rebuild the index in the new
-#    embedding space.  Without a rebuild, similarity search will still work but
-#    results will be semantically incorrect.
+#    (DefaultEmbeddingFunction).  The constructor now falls back to the
+#    persisted/default embedding space if it detects that the existing
+#    collections were created that way, so restored backups can still be
+#    opened without a manual rebuild.  If you want to migrate to a new
+#    embedding backend, rebuild data/chroma_db explicitly.
 _NEAR_DUPLICATE_THRESHOLD = 0.10
 
 
@@ -54,7 +57,16 @@ class Memory:
                 "chromadb is required to use Memory. Install project dependencies before running the agent."
             )
 
-        self.client = chromadb.PersistentClient(path=persist_dir)
+        self.client = chromadb.PersistentClient(
+            path=persist_dir,
+            settings=Settings(
+                is_persistent=True,
+                persist_directory=persist_dir,
+                chroma_query_request_timeout_seconds=300,
+                chroma_sysdb_request_timeout_seconds=300,
+                chroma_logservice_request_timeout_seconds=300,
+            ),
+        )
         if _OLLAMA_EF_AVAILABLE:
             self.ef = _ChromaOllamaEF(
                 url=OLLAMA_BASE_URL,
@@ -63,9 +75,18 @@ class Memory:
         else:
             self.ef = embedding_functions.DefaultEmbeddingFunction()
 
-        self.conversations = self._open_collection("conversations")
-        self.knowledge     = self._open_collection("knowledge")
-        self.corrections   = self._open_collection("corrections")
+        try:
+            self.conversations = self._open_collection("conversations")
+            self.knowledge     = self._open_collection("knowledge")
+            self.corrections   = self._open_collection("corrections")
+        except RuntimeError as exc:
+            if _OLLAMA_EF_AVAILABLE and "persisted: default" in str(exc):
+                self.ef = embedding_functions.DefaultEmbeddingFunction()
+                self.conversations = self._open_collection("conversations")
+                self.knowledge     = self._open_collection("knowledge")
+                self.corrections   = self._open_collection("corrections")
+            else:
+                raise
 
         # Persistent pending-feedback file: survives process crashes.
         # Stored next to the chroma_db folder (e.g. data/last_exchange.json).
@@ -79,11 +100,10 @@ class Memory:
         """
         Open or create a ChromaDB collection with self.ef.
 
-        If the stored embedding-function config conflicts with self.ef (e.g. the
-        collection was previously built with DefaultEmbeddingFunction / MiniLM and
-        we are now switching to OllamaEmbeddingFunction), we refuse to auto-delete
-        the existing collection.  That avoids silent data loss; the user must back
-        up or rebuild the knowledge base explicitly before continuing.
+        If the stored embedding-function config conflicts with self.ef, we refuse
+        to auto-delete the existing collection.  Instead, the caller may choose to
+        fall back to a compatible embedding backend.  That avoids silent data
+        loss while still allowing restored backups to open.
         """
         try:
             return self.client.get_or_create_collection(
@@ -96,13 +116,13 @@ class Memory:
             import logging
             logging.getLogger("ai_agent.memory").warning(
                 "Embedding function changed for '%s' collection. "
-                "Refusing to auto-delete data; re-run ingest.py after backing up "
-                "or migrating the existing knowledge base.",
+                "Refusing to auto-delete data; falling back to a compatible "
+                "embedding backend or re-run ingest.py after migrating the "
+                "existing knowledge base.",
                 name,
             )
             raise RuntimeError(
-                f"Embedding function conflict for '{name}'. Back up or rebuild data/chroma_db "
-                "before starting the agent with a new embedding backend."
+                f"Embedding function conflict for '{name}': {exc}"
             ) from exc
 
     # ── Conversations ──────────────────────────────────────────────────────────

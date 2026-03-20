@@ -43,11 +43,11 @@ except ImportError:
 _SUPPORTED_EXTS = (".txt", ".pdf", ".py", ".md", ".json", ".csv", ".html")
 # Keep JSON import batches small so Chroma similarity queries stay bounded even
 # on very large datasets.
-_JSON_INGEST_BATCH_SIZE = 25
+_JSON_INGEST_BATCH_SIZE = 1
 _JSON_FAST_INGEST_THRESHOLD = 1000
 # Large JSON datasets are written in smaller chunk batches so embedding writes
 # stay under the Ollama/Chroma request limits.
-_JSON_WRITE_BATCH_SIZE = 8
+_JSON_WRITE_BATCH_SIZE = 1
 _JSON_CHECKPOINT_DIR = os.path.join("data", "ingest_state")
 _JSON_WRITE_RETRIES = 2
 
@@ -92,7 +92,10 @@ def _json_ingest_payloads(path: str) -> list[str]:
     blob.
     """
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # PowerShell-generated JSON files may include a UTF-8 BOM. Use
+        # utf-8-sig so those files parse as normal JSON instead of falling back
+        # to a single giant text payload.
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except Exception:
         return [read_txt(path)]
