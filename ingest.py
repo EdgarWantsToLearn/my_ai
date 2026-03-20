@@ -17,7 +17,10 @@ import sys
 import os
 import re
 import csv
+import json
+import hashlib
 import requests
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pypdf import PdfReader
 from bs4 import BeautifulSoup
@@ -38,6 +41,15 @@ except ImportError:
     _LI_READER_AVAILABLE = False
 
 _SUPPORTED_EXTS = (".txt", ".pdf", ".py", ".md", ".json", ".csv", ".html")
+# Keep JSON import batches small so Chroma similarity queries stay bounded even
+# on very large datasets.
+_JSON_INGEST_BATCH_SIZE = 25
+_JSON_FAST_INGEST_THRESHOLD = 1000
+# Large JSON datasets are written in smaller chunk batches so embedding writes
+# stay under the Ollama/Chroma request limits.
+_JSON_WRITE_BATCH_SIZE = 8
+_JSON_CHECKPOINT_DIR = os.path.join("data", "ingest_state")
+_JSON_WRITE_RETRIES = 2
 
 console = Console(highlight=False)
 
@@ -69,6 +81,74 @@ def read_md(path: str) -> str:
 
 def read_json(path: str) -> str:
     return read_txt(path)
+
+
+def _json_ingest_payloads(path: str) -> list[str]:
+    """
+    Return ingest-friendly JSON payloads.
+
+    Top-level arrays are split into one record per item so large datasets can be
+    chunked and deduplicated incrementally instead of being treated as one huge
+    blob.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return [read_txt(path)]
+
+    if isinstance(data, list):
+        payloads = [json.dumps(item, indent=2, ensure_ascii=False) for item in data]
+    else:
+        payloads = [json.dumps(data, indent=2, ensure_ascii=False)]
+    return [payload for payload in payloads if payload.strip()]
+
+
+def _json_checkpoint_path(path: str) -> str:
+    digest = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()
+    return os.path.join(_JSON_CHECKPOINT_DIR, f"{digest}.json")
+
+
+def _load_json_checkpoint(path: str) -> tuple[int, int]:
+    checkpoint_path = _json_checkpoint_path(path)
+    try:
+        with open(checkpoint_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        stat = os.stat(path)
+    except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError, TypeError):
+        return 0, 0
+
+    if data.get("source_path") != os.path.abspath(path):
+        return 0, 0
+    if data.get("source_size") != stat.st_size or data.get("source_mtime_ns") != stat.st_mtime_ns:
+        return 0, 0
+    return max(0, int(data.get("payload_index", 0))), max(0, int(data.get("chunk_offset", 0)))
+
+
+def _save_json_checkpoint(path: str, payload_index: int, chunk_offset: int):
+    os.makedirs(_JSON_CHECKPOINT_DIR, exist_ok=True)
+    checkpoint_path = _json_checkpoint_path(path)
+    tmp_path = checkpoint_path + ".tmp"
+    stat = os.stat(path)
+    data = {
+        "source_path": os.path.abspath(path),
+        "source_size": stat.st_size,
+        "source_mtime_ns": stat.st_mtime_ns,
+        "payload_index": max(0, int(payload_index)),
+        "chunk_offset": max(0, int(chunk_offset)),
+        "updated_at": datetime.now().isoformat(),
+    }
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, checkpoint_path)
+
+
+def _clear_json_checkpoint(path: str):
+    checkpoint_path = _json_checkpoint_path(path)
+    try:
+        os.remove(checkpoint_path)
+    except FileNotFoundError:
+        pass
 
 
 def read_csv(path: str) -> str:
@@ -135,7 +215,9 @@ def _read_supported_file(path: str) -> tuple[str, str]:
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
         return path, read_pdf(path)
-    if ext in (".txt", ".py", ".md", ".json"):
+    if ext == ".json":
+        return path, "\n\n".join(_json_ingest_payloads(path))
+    if ext in (".txt", ".py", ".md"):
         return path, read_txt(path)
     if ext == ".csv":
         return path, read_csv(path)
@@ -230,6 +312,65 @@ def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int,
     return added, skipped
 
 
+def _write_chunks_in_batches(
+    chunks: list[str],
+    source: str,
+    memory: Memory,
+    start_index: int = 0,
+    batch_size: int = _JSON_WRITE_BATCH_SIZE,
+):
+    """Write chunks in smaller batches to keep add calls short and reliable."""
+    if not chunks:
+        return
+    for offset in range(0, len(chunks), batch_size):
+        batch = chunks[offset:offset + batch_size]
+        batch_start = start_index + offset
+        if hasattr(memory, "add_chunks"):
+            memory.add_chunks(
+                batch,
+                source=source,
+                chunk_indices=list(range(batch_start, batch_start + len(batch))),
+            )
+        else:
+            for chunk_index, chunk in enumerate(batch, start=batch_start):
+                memory.add_chunk(chunk, source=source, chunk_index=chunk_index)
+
+
+def _write_chunks_with_retry(
+    chunks: list[str],
+    source: str,
+    memory: Memory,
+    start_index: int = 0,
+    batch_size: int = _JSON_WRITE_BATCH_SIZE,
+    retries: int = _JSON_WRITE_RETRIES,
+):
+    """Write batches with a small retry/backoff for transient add failures."""
+    delay = 0.5
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            _write_chunks_in_batches(
+                chunks,
+                source=source,
+                memory=memory,
+                start_index=start_index,
+                batch_size=batch_size,
+            )
+            return
+        except Exception as exc:
+            last_error = exc
+            if attempt >= retries:
+                raise
+            console.print(
+                f"[dim]RETRY[/dim] {source} batch starting at {start_index} after {exc}"
+            )
+            import time
+            time.sleep(delay)
+            delay = min(delay * 2, 4.0)
+    if last_error is not None:
+        raise last_error
+
+
 def _iter_supported_files(folder: str, recursive: bool = False) -> list[str]:
     if recursive:
         found: list[str] = []
@@ -268,8 +409,57 @@ def ingest_file(path: str, memory: Memory):
     try:
         if ext == ".pdf":
             text = read_pdf(path)
-        elif ext in (".txt", ".py", ".md", ".json"):
+        elif ext in (".txt", ".py", ".md"):
             text = read_txt(path)
+        elif ext == ".json":
+            payloads = _json_ingest_payloads(path)
+            if not payloads:
+                console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
+                return
+            start_payload, chunk_offset = _load_json_checkpoint(path)
+            if start_payload >= len(payloads):
+                start_payload = 0
+                chunk_offset = 0
+            if start_payload > 0:
+                console.print(
+                    f"[dim]RESUME[/dim] {name} from payload {start_payload + 1}/{len(payloads)}"
+                )
+            total_added = total_skipped = 0
+            use_fast_path = len(payloads) > _JSON_FAST_INGEST_THRESHOLD
+            for start in range(start_payload, len(payloads), _JSON_INGEST_BATCH_SIZE):
+                batch_payloads = payloads[start:start + _JSON_INGEST_BATCH_SIZE]
+                chunks: list[str] = []
+                for payload in batch_payloads:
+                    chunks.extend(_chunk_text(payload))
+                if not chunks:
+                    continue
+                if use_fast_path:
+                    console.print(
+                        f"[dim]JSON[/dim] {name}: payloads {start + 1}-{start + len(batch_payloads)} "
+                        f"of {len(payloads)} -> {len(chunks)} chunks"
+                    )
+                    _save_json_checkpoint(path, start, chunk_offset)
+                    _write_chunks_with_retry(
+                        chunks,
+                        source=name,
+                        memory=memory,
+                        start_index=chunk_offset,
+                    )
+                    total_added += len(chunks)
+                else:
+                    console.print(
+                        f"[dim]JSON[/dim] {name}: payloads {start + 1}-{start + len(batch_payloads)} "
+                        f"of {len(payloads)} -> {len(chunks)} chunks"
+                    )
+                    _save_json_checkpoint(path, start, chunk_offset)
+                    batch_added, batch_skipped = _ingest_chunks(chunks, source=name, memory=memory)
+                    total_added += batch_added
+                    total_skipped += batch_skipped
+                chunk_offset += len(chunks)
+                _save_json_checkpoint(path, start + len(batch_payloads), chunk_offset)
+            _report(name, total_added, total_skipped)
+            _clear_json_checkpoint(path)
+            return True
         elif ext == ".csv":
             text = read_csv(path)
         elif ext == ".html":

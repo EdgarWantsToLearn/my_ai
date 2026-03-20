@@ -625,11 +625,197 @@ class TestIngestJsonUnit(unittest.TestCase):
         ingest.ingest_file(path, mock_mem)
         self.assertTrue(mock_mem.add_chunks.called, "add_chunks was never called")
 
+    def test_ingest_json_array_is_split_record_by_record(self):
+        """
+        Large JSON arrays must be split into per-record payloads before chunking.
+        This keeps ingestion practical for datasets like function_calling_60k.
+        """
+        import ingest
+        path = self._write_json("records.json", _JSON_ARRAY)
+
+        mock_mem = MagicMock()
+        mock_mem.find_similar_chunks.side_effect = lambda chunks: [None] * len(chunks)
+        mock_mem.add_chunks.return_value = None
+
+        captured = {}
+
+        def fake_ingest_chunks(chunks, source, memory):
+            captured["chunks"] = list(chunks)
+            captured["source"] = source
+            return len(chunks), 0
+
+        with patch.object(ingest, "_ingest_chunks", side_effect=fake_ingest_chunks):
+            ok = ingest.ingest_file(path, mock_mem)
+
+        self.assertTrue(ok)
+        self.assertEqual(captured["source"], "records.json")
+        self.assertGreaterEqual(
+            len(captured["chunks"]),
+            len(_JSON_ARRAY),
+            "JSON array was not split into per-record chunks",
+        )
+
+    def test_ingest_json_array_batches_large_inputs(self):
+        """
+        JSON arrays larger than the batch size must be processed in multiple
+        similarity-search batches.
+        """
+        import ingest
+        path = self._write_json("batched.json", _JSON_ARRAY)
+
+        mock_mem = MagicMock()
+        mock_mem.find_similar_chunks.side_effect = lambda chunks: [None] * len(chunks)
+        mock_mem.add_chunks.return_value = None
+
+        batch_sizes = []
+
+        def fake_ingest_chunks(chunks, source, memory):
+            batch_sizes.append(len(chunks))
+            return len(chunks), 0
+
+        with patch.object(ingest, "_JSON_INGEST_BATCH_SIZE", 2), \
+             patch.object(ingest, "_ingest_chunks", side_effect=fake_ingest_chunks):
+            ok = ingest.ingest_file(path, mock_mem)
+
+        self.assertTrue(ok)
+        self.assertEqual(batch_sizes, [2, 2, 1])
+
+    def test_large_json_array_uses_fast_add_path(self):
+        """
+        Very large JSON arrays should skip semantic duplicate search and write
+        directly in batches.
+        """
+        import ingest
+        path = self._write_json("fast.json", _JSON_ARRAY)
+
+        mock_mem = MagicMock()
+        mock_mem.add_chunks.return_value = None
+
+        add_batches = []
+
+        def fake_add_chunks(chunks, source, chunk_indices):
+            add_batches.append((source, len(chunks), list(chunk_indices)))
+
+        with patch.object(ingest, "_JSON_FAST_INGEST_THRESHOLD", 2), \
+             patch.object(mock_mem, "add_chunks", side_effect=fake_add_chunks), \
+             patch.object(ingest, "_ingest_chunks") as mock_ingest_chunks:
+            ok = ingest.ingest_file(path, mock_mem)
+
+        self.assertTrue(ok)
+        self.assertFalse(mock_ingest_chunks.called, "Fast path should skip semantic dedupe")
+        self.assertEqual(add_batches[0][0], "fast.json")
+        self.assertGreaterEqual(len(add_batches), 1)
+        self.assertEqual(sum(batch[1] for batch in add_batches), len(_JSON_ARRAY))
+
+    def test_write_chunks_in_batches_splits_small_add_calls(self):
+        """
+        The low-level batch writer must split a large write into small add calls.
+        """
+        import ingest
+
+        mock_mem = MagicMock()
+        add_batches = []
+
+        def fake_add_chunks(texts, source, chunk_indices):
+            add_batches.append((source, list(texts), list(chunk_indices)))
+
+        mock_mem.add_chunks.side_effect = fake_add_chunks
+        chunks = [f"chunk {i}" for i in range(9)]
+
+        ingest._write_chunks_in_batches(chunks, "data.json", mock_mem, start_index=10, batch_size=4)
+
+        self.assertEqual([len(batch[1]) for batch in add_batches], [4, 4, 1])
+        self.assertEqual(add_batches[0][2], [10, 11, 12, 13])
+        self.assertEqual(add_batches[-1][2], [18])
+
+    def test_write_chunks_with_retry_retries_then_succeeds(self):
+        """
+        Transient write failures should be retried before the ingest gives up.
+        """
+        import ingest
+
+        mock_mem = MagicMock()
+        calls = []
+
+        def flaky_add_chunks(texts, source, chunk_indices):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                raise RuntimeError("transient")
+
+        mock_mem.add_chunks.side_effect = flaky_add_chunks
+        chunks = ["a", "b", "c"]
+
+        with patch.object(ingest, "console") as mock_console:
+            ingest._write_chunks_with_retry(chunks, "data.json", mock_mem, batch_size=2, retries=1)
+
+        self.assertEqual(len(calls), 3)
+        mock_console.print.assert_any_call("[dim]RETRY[/dim] data.json batch starting at 0 after transient")
+
+    def test_json_checkpoint_saved_before_batch_write(self):
+        """
+        Progress should be checkpointed before a batch write starts so a crash
+        still leaves resumable state behind.
+        """
+        import ingest
+        path = self._write_json("checkpoint.json", _JSON_ARRAY)
+        checkpoint_dir = tempfile.mkdtemp(prefix="json_checkpoint_")
+
+        try:
+            saved = []
+
+            def fake_save(source_path, payload_index, chunk_offset):
+                saved.append((payload_index, chunk_offset))
+
+            with patch.object(ingest, "_JSON_CHECKPOINT_DIR", checkpoint_dir), \
+                 patch.object(ingest, "_JSON_INGEST_BATCH_SIZE", 2), \
+                 patch.object(ingest, "_JSON_FAST_INGEST_THRESHOLD", 0), \
+                 patch.object(ingest, "_chunk_text", side_effect=lambda text: [text]), \
+                 patch.object(ingest, "_save_json_checkpoint", side_effect=fake_save), \
+                 patch.object(ingest, "_write_chunks_in_batches") as mock_write:
+                ingest.ingest_file(path, MagicMock())
+
+            self.assertGreaterEqual(len(saved), 1)
+            self.assertTrue(mock_write.called)
+        finally:
+            shutil.rmtree(checkpoint_dir, ignore_errors=True)
+
+    def test_json_checkpoint_allows_resume_after_partial_failure(self):
+        """
+        A transient JSON batch failure should be retried and still complete.
+        """
+        import ingest
+        path = self._write_json("resume.json", _JSON_ARRAY)
+        checkpoint_dir = tempfile.mkdtemp(prefix="json_checkpoint_")
+
+        try:
+            calls = []
+
+            def flaky_write(chunks, source, memory, start_index=0, batch_size=8):
+                calls.append(start_index)
+                if len(calls) == 2:
+                    raise RuntimeError("boom")
+
+            with patch.object(ingest, "_JSON_CHECKPOINT_DIR", checkpoint_dir), \
+                 patch.object(ingest, "_JSON_INGEST_BATCH_SIZE", 2), \
+                 patch.object(ingest, "_JSON_FAST_INGEST_THRESHOLD", 0), \
+                 patch.object(ingest, "_chunk_text", side_effect=lambda text: [text]), \
+                 patch.object(ingest, "_write_chunks_in_batches", side_effect=flaky_write):
+                ok = ingest.ingest_file(path, MagicMock())
+
+            self.assertTrue(ok)
+            self.assertGreaterEqual(len(calls), 3)
+            self.assertIn(2, calls)
+            with patch.object(ingest, "_JSON_CHECKPOINT_DIR", checkpoint_dir):
+                self.assertFalse(os.path.exists(ingest._json_checkpoint_path(path)))
+        finally:
+            shutil.rmtree(checkpoint_dir, ignore_errors=True)
+
     def test_ingest_file_returns_false_on_reader_failure(self):
         import ingest
         path = self._write_json("boom.json", _JSON_FLAT)
 
-        with patch.object(ingest, "read_txt", side_effect=RuntimeError("boom")):
+        with patch.object(ingest.json, "load", side_effect=RuntimeError("boom")), \
+             patch.object(ingest, "read_txt", side_effect=RuntimeError("boom")):
             ok = ingest.ingest_file(path, MagicMock())
 
         self.assertFalse(ok)
@@ -756,7 +942,7 @@ class TestIngestJsonIntegration(unittest.TestCase):
         mem = _make_memory(self.tmp_chroma)
         self._write_json("facts.json", _JSON_ARRAY)
 
-        if ingest._LI_READER_AVAILABLE:
+        if ingest._LI_SPLITTER_AVAILABLE:
             ingest._ingest_folder_with_reader(self.tmp_folder, mem)
         else:
             for fname in os.listdir(self.tmp_folder):
@@ -765,6 +951,31 @@ class TestIngestJsonIntegration(unittest.TestCase):
         self.assertGreater(
             mem.knowledge.count(), 0,
             "No chunks stored when ingesting a folder containing a .json file",
+        )
+
+    @needs_ollama
+    def test_ingest_named_function_calling_folder(self):
+        """
+        A folder named like the external function_calling_60k dataset must ingest
+        recursively when it contains JSON files.
+        """
+        import ingest
+        mem = _make_memory(self.tmp_chroma)
+        dataset_root = os.path.join(self.tmp_folder, "function_calling_60k")
+        os.makedirs(dataset_root, exist_ok=True)
+        self._write_json("function_calling_60k/sample.json", _JSON_ARRAY)
+
+        if ingest._LI_SPLITTER_AVAILABLE:
+            ingest._ingest_folder_with_reader(self.tmp_folder, mem)
+        else:
+            for root, _, files in os.walk(self.tmp_folder):
+                for fname in files:
+                    ingest.ingest_file(os.path.join(root, fname), mem)
+
+        self.assertGreater(
+            mem.knowledge.count(),
+            0,
+            "No chunks stored when ingesting a function_calling_60k-style folder",
         )
 
 
