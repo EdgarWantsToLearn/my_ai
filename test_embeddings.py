@@ -639,20 +639,22 @@ class TestIngestJsonUnit(unittest.TestCase):
         mock_mem.find_similar_chunks.side_effect = lambda chunks: [None] * len(chunks)
         mock_mem.add_chunks.return_value = None
 
-        captured = {}
+        captured_chunks = []
+        captured_sources = []
 
         def fake_ingest_chunks(chunks, source, memory):
-            captured["chunks"] = list(chunks)
-            captured["source"] = source
+            captured_chunks.extend(chunks)
+            captured_sources.append(source)
             return len(chunks), 0
 
         with patch.object(ingest, "_ingest_chunks", side_effect=fake_ingest_chunks):
             ok = ingest.ingest_file(path, mock_mem)
 
         self.assertTrue(ok)
-        self.assertEqual(captured["source"], "records.json")
+        self.assertTrue(captured_sources)
+        self.assertTrue(all(source == "records.json" for source in captured_sources))
         self.assertGreaterEqual(
-            len(captured["chunks"]),
+            len(captured_chunks),
             len(_JSON_ARRAY),
             "JSON array was not split into per-record chunks",
         )
