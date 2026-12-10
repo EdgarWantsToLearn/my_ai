@@ -1,4 +1,5 @@
 import asyncio
+from importlib.metadata import PackageNotFoundError, metadata
 import json
 import re
 import uuid
@@ -43,7 +44,10 @@ _MAX_PAST = RAG_MAX_PAST_FAST if _FAST_PROFILE else RAG_MAX_PAST
 _FETCH_PAST = RAG_FETCH_PAST_FAST if _FAST_PROFILE else RAG_FETCH_PAST
 _MAX_TOOL_CALLS = MAX_TOOL_CALLS_FAST if _FAST_PROFILE else MAX_TOOL_CALLS
 _MAX_AUTONOMOUS_STEPS = MAX_AUTONOMOUS_STEPS_FAST if _FAST_PROFILE else MAX_AUTONOMOUS_STEPS
-_SYSTEM_PROMPT_BASE = SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT
+_SYSTEM_PROMPT_BASE = (SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT) + (
+    "\nWhen reporting the contents of a dependency manifest, copy each requirement exactly as written, "
+    "including version operators, version numbers, extras and markers. Keep unversioned entries unversioned."
+)
 _SUMMARY_CAP_PER_TURN = max(0, SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN)
 
 
@@ -183,13 +187,14 @@ class CodingAgent:
         # were found; a single clean chunk is sent when tools fired.
         _stream_chunks: list[str] = []
         _buf_cb = (lambda chunk: _stream_chunks.append(chunk)) if self._on_text_chunk else None
+        greeting_requested = _GREETING_REQUEST_RE.fullmatch(user_message.strip()) is not None
         response = await _call_with_retry(
             self.client,
             on_text_chunk=_buf_cb,
             model=MODEL_SMART,
-            system=self._build_system_prompt(),
+            system="Reply directly with a friendly greeting." if greeting_requested else self._build_system_prompt(),
             messages=self.history,
-            tools=TOOL_SCHEMAS,
+            tools=[] if greeting_requested else TOOL_SCHEMAS,
         )
         response = _normalize_response(response)
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
@@ -381,6 +386,65 @@ class CodingAgent:
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
         self._on_text_chunk = on_text_chunk
+
+        requirements_request = _REQUIREMENTS_REQUEST.fullmatch(user_message.strip())
+        if requirements_request:
+            result = await asyncio.to_thread(security.call, "read_file", path="requirements.txt")
+            if on_tool_result:
+                on_tool_result("read_file", result)
+            reply = result.get("content", result.get("error", "Unable to read requirements.txt."))
+            if result.get("success") and requirements_request.group("explain"):
+                entries = []
+                descriptions = {}
+                notes = {}
+                for entry in reply.splitlines():
+                    match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", entry.strip())
+                    if not match:
+                        continue
+                    name = match.group()
+                    entries.append((entry, name))
+                    try:
+                        info = metadata(name)
+                    except PackageNotFoundError:
+                        notes[name] = ""
+                        continue
+                    summary = info.get("Summary") or ""
+                    descriptions[name] = summary
+                    notes[name] = summary
+                    if len(summary.split()) < 3:
+                        notes[name] += " " + str(info.get("Description") or info.get_payload() or "")[:2300]
+
+                if entries:
+                    explanation = await _call_with_retry(
+                        self.client,
+                        model=MODEL_SMART,
+                        system=(
+                            "Return only a JSON object mapping each supplied package name to one short "
+                            "sentence explaining its purpose. Preserve the keys. Use the supplied local "
+                            "package metadata as reference material. Do not guess project-specific uses."
+                        ),
+                        messages=[{"role": "user", "content": json.dumps(notes, ensure_ascii=False)}],
+                        tools=[],
+                    )
+                    answer = _extract_text(explanation).strip()
+                    try:
+                        generated = json.loads(answer.removeprefix("```json").removesuffix("```").strip())
+                    except ValueError:
+                        generated = {}
+                    if isinstance(generated, dict):
+                        for name in notes:
+                            description = generated.get(name)
+                            if isinstance(description, str) and description.strip():
+                                descriptions[name] = " ".join(description.split())
+                reply = "\n".join(
+                    f"{entry} — {descriptions.get(name) or 'Package description unavailable.'}"
+                    for entry, name in entries
+                )
+            self.history.append({"role": "user", "content": user_message})
+            self.history.append({"role": "assistant", "content": [TextBlock(type="text", text=reply)]})
+            self._last_user_message = user_message
+            self._last_ai_response = reply
+            return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
         if _is_simple_greeting(user_message):
             reply = "hello"
@@ -1181,8 +1245,26 @@ def _extract_text(response: ModelResponse) -> str:
     return _strip_xml_blocks(raw)
 
 
+# A listing is already answered by the file itself. Leave analysis and multi-step requests to the model.
+_REQUIREMENTS_REQUEST = re.compile(
+    r"(?:(?:hi|hello|hey)[\s,!]+)?(?:please\s+)?(?:read|show|list|print|display)\s+"
+    r"(?:the\s+(?:contents|requirements)\s+(?:of|in)\s+)?`?(?:\./)?requirements\.txt`?"
+    r"(?:\s+and\s+(?:(?:tell|show)\s+me\s+(?:what\s+it\s+contains|its\s+contents)|"
+    r"(?P<explain>(?:explain|describe)\s+(?:what\s+each\s+(?:package|dependency)\s+"
+    r"(?:is\s+used\s+for|does)|the\s+purpose\s+of\s+each\s+(?:package|dependency)))))?[.!?]*",
+    re.IGNORECASE,
+)
+
 _GREETING_RE = re.compile(
     r"^\s*(?:hi|hello|hey|howdy|good\s+(?:morning|afternoon|evening))[\s!.?]*$",
+    re.IGNORECASE,
+)
+
+# Match standalone requests, so a greeting before a coding task still allows tools.
+_GREETING_REQUEST_RE = re.compile(
+    r"(?:(?:hi|hello|hey)[!., ]+)?(?:please\s+)?"
+    r"(?:(?:reply|respond)\s+with|give\s+me|send\s+me)\s+"
+    r"(?:(?:one|a)\s+)?(?:(?:short|brief|friendly)\s+)*greeting[.!?]*",
     re.IGNORECASE,
 )
 

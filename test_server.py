@@ -2,7 +2,9 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import server
 
@@ -98,14 +100,20 @@ def test_ws_reset_cancels_active_task_and_returns_info():
             assert "reset" in frame["message"].lower()
 
 
-def test_ws_rejects_invalid_token_when_configured():
-    with patch.object(server, "WS_SHARED_TOKEN", "secret-token"), patch.object(server, "_warm_ollama", _noop_warm_ollama):
-        with _make_client() as client:
-            try:
-                with client.websocket_connect("/ws"):
-                    raise AssertionError("Expected websocket handshake to fail")
-            except Exception:
-                pass
+@pytest.mark.parametrize("token", [None, "incorrect-token"])
+def test_ws_rejects_invalid_token_when_configured(token):
+    origin = "http://localhost:3000"
+    headers = {"origin": origin}
+    if token is not None:
+        headers["x-agent-token"] = token
+
+    with patch.object(server, "WS_SHARED_TOKEN", "secret-token"), patch.object(server, "CORS_ALLOWED_ORIGINS", [origin]):
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with _make_client().websocket_connect("/ws", headers=headers):
+                pytest.fail("The server accepted an unauthenticated WebSocket")
+
+    assert closed.value.code == 1008
+    assert closed.value.reason == "Invalid authentication token"
 
 
 def test_ws_accepts_query_token_when_configured():
