@@ -515,5 +515,33 @@ class TestOllamaToolStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.content[0].input, {"path": "input.txt"})
 
 
+class TestOllamaGpuOptions(unittest.IsolatedAsyncioTestCase):
+    async def test_gpu_defaults_merge_with_per_call_options(self):
+        import json
+        import httpx
+        import agent.core as core
+
+        payloads = []
+
+        def handle(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"message": {"content": "ok"}})
+
+        defaults = {"num_gpu": 99, "main_gpu": 0}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with patch.object(core, "_get_http_client", return_value=client), patch.object(core, "OLLAMA_OPTIONS", defaults):
+                for options in [None, {"num_ctx": 4096}, {"num_gpu": 0}]:
+                    await core._call_with_retry(
+                        core.OllamaClient("http://local"), model="test",
+                        messages=[{"role": "user", "content": "Hello"}], options=options,
+                    )
+
+        self.assertEqual([payload["options"] for payload in payloads], [
+            {"num_gpu": 99, "main_gpu": 0},
+            {"num_gpu": 99, "main_gpu": 0, "num_ctx": 4096},
+            {"num_gpu": 0, "main_gpu": 0},
+        ])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

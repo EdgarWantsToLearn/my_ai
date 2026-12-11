@@ -125,3 +125,17 @@ def test_ws_accepts_query_token_when_configured():
     assert frames[0]["type"] == "text"
     assert frames[1]["type"] == "tool"
     assert frames[2]["type"] == "done"
+
+
+def test_startup_warmup_uses_gpu_options():
+    from unittest.mock import AsyncMock
+
+    client = SimpleNamespace(post=AsyncMock())
+    defaults = {"num_gpu": 99, "main_gpu": 0}
+    with patch("agent.core._get_http_client", return_value=client), patch.object(server, "OLLAMA_OPTIONS", defaults):
+        asyncio.run(server._warm_ollama())
+
+    client.post.assert_awaited_once()
+    assert client.post.call_args.kwargs["json"]["options"] == {
+        "num_gpu": 99, "main_gpu": 0, "num_predict": 1,
+    }

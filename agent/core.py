@@ -17,6 +17,7 @@ from config import (
     MODEL_SMART,
     OLLAMA_BASE_URL,
     OLLAMA_KEEP_ALIVE,
+    OLLAMA_OPTIONS,
     RAG_FETCH_PAST,
     RAG_FETCH_PAST_FAST,
     RAG_MAX_PAST,
@@ -809,10 +810,9 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             "tools": _to_ollama_tools(tools),
             "stream": bool(on_text_chunk),
             "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {**OLLAMA_OPTIONS, **(kwargs.get("options") or {})},
         }
 
-        if "options" in kwargs:
-            payload["options"] = kwargs["options"]
         if "format" in kwargs:
             payload["format"] = kwargs["format"]
 

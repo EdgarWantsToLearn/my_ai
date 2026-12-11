@@ -60,6 +60,7 @@ from config import (
     DEV_TRUST_ALL_ORIGINS,
     MODEL_FAST,
     OLLAMA_BASE_URL,
+    OLLAMA_OPTIONS,
     SERVER_HOST,
     SERVER_PORT,
     SERVER_RELOAD,
@@ -98,7 +99,7 @@ async def _warm_ollama() -> None:
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": False,
                 "keep_alive": "20m",
-                "options": {"num_predict": 1},
+                "options": {**OLLAMA_OPTIONS, "num_predict": 1},
             },
             timeout=30,
         )

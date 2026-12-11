@@ -34,6 +34,12 @@ MODEL_FAST  = os.getenv("MODEL_FAST", OLLAMA_MODEL_FAST if AI_PROVIDER == "ollam
 MODEL       = MODEL_SMART
 RESPONSE_PROFILE = os.getenv("RESPONSE_PROFILE", "balanced").strip().lower()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "20m").strip()
+# Offload the default model to GPU 0; explicit callers can select CPU with num_gpu=0.
+OLLAMA_OPTIONS = {
+    "num_gpu": int(os.getenv("OLLAMA_NUM_GPU", "99")),
+    "main_gpu": int(os.getenv("OLLAMA_MAIN_GPU", "0")),
+}
+
 
 # â”€â”€ RAG context budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # RAG_TOTAL_BUDGET   : tokens reserved for the full RAG memory block
