@@ -453,5 +453,67 @@ class TestCircuitBreaker(AgentTestBase):
         self.assertEqual(outcome.reason, "done")
 
 
+class TestDependentToolOrder(AgentTestBase):
+    async def test_dependent_call_waits_for_a_new_model_decision(self):
+        written = False
+        observed = []
+
+        def execute(name, **kwargs):
+            nonlocal written
+            if name == "write_file":
+                written = True
+                return {"success": True}
+            observed.append((kwargs["path"], written))
+            return {"success": written, "content": "saved"}
+
+        self.mock_security.call.side_effect = execute
+        self.mock_api.side_effect = [
+            _multi_tool_response([
+                ("save", "write_file", {"path": "output.txt", "content": "saved"}),
+                ("guessed", "read_file", {"path": "guessed.txt"}),
+            ]),
+            _tool_response("verify", "read_file", {"path": "output.txt"}),
+            _text_response("Saved and verified."),
+        ]
+
+        outcome = await self.agent.run_task("Create output.txt and verify its contents.")
+
+        self.assertEqual(observed, [("output.txt", True)])
+        self.assertEqual(outcome.reason, "done")
+        first_assistant = next(turn for turn in self.agent.history if turn["role"] == "assistant")
+        self.assertEqual(len(first_assistant["content"]), 1)
+
+
+class TestOllamaToolStreaming(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_tool_call_closes_stream_before_speculative_calls(self):
+        import json
+        import httpx
+        import agent.core as core
+
+        class ToolStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for arguments in [{}, {"path": "input.txt"}]:
+                    packet = {"message": {"tool_calls": [{
+                        "function": {"name": "read_file", "arguments": arguments}
+                    }]}, "done": False}
+                    yield (json.dumps(packet) + "\n").encode()
+                raise AssertionError("The backend consumed generation after a complete tool call")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=ToolStream())
+        )) as client:
+            with patch.object(core, "_get_http_client", return_value=client):
+                response = await core._call_with_retry(
+                    core.OllamaClient("http://local"), model="test", system="Read input",
+                    messages=[{"role": "user", "content": "Read input.txt"}],
+                    tools=[schema for schema in core.TOOL_SCHEMAS if schema["name"] == "read_file"],
+                    on_text_chunk=lambda chunk: None,
+                )
+
+        self.assertEqual(response.stop_reason, "tool_use")
+        self.assertEqual(len(response.content), 1)
+        self.assertEqual(response.content[0].input, {"path": "input.txt"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

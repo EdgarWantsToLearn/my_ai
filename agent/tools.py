@@ -1018,7 +1018,7 @@ TOOL_SCHEMAS: list[dict] = [
         "name": "scan_project_structure",
         "description": (
             "Return a recursive directory tree of the project root. "
-            "Always call this first before guessing any file path."
+            "Use when a file path is unknown; read a supplied path directly."
         ),
         "input_schema": {"type": "object", "properties": {}},
     },
@@ -1074,7 +1074,8 @@ TOOL_SCHEMAS: list[dict] = [
         "name": "run_code",
         "description": (
             "Execute a Python snippet and return stdout/stderr. "
-            "Hard timeout: 10 s. If it fails, read the error and retry with a fix."
+            "Isolated Docker sandbox: no access to project files and no persistent file writes. "
+            "Use read_file and write_file for project files. Hard timeout: 10 s."
         ),
         "input_schema": {
             "type": "object",
@@ -1196,3 +1197,11 @@ TOOL_SCHEMAS: list[dict] = [
         },
     },
 ]
+
+
+def available_tool_schemas() -> list[dict]:
+    """Expose tools supported by this process's runtime."""
+    return [
+        schema for schema in TOOL_SCHEMAS
+        if schema["name"] != "run_code" or _DOCKER_AVAILABLE
+    ]

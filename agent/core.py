@@ -1,5 +1,4 @@
 import asyncio
-from importlib.metadata import PackageNotFoundError, metadata
 import json
 import re
 import uuid
@@ -31,7 +30,7 @@ from config import (
     SYSTEM_PROMPT_FAST,
 )
 from agent.memory import Memory
-from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security
+from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security, available_tool_schemas
 
 # Exponential backoff delays in seconds (3 retries -> 4 total attempts max).
 _RETRY_DELAYS = (1, 2, 4)
@@ -44,10 +43,7 @@ _MAX_PAST = RAG_MAX_PAST_FAST if _FAST_PROFILE else RAG_MAX_PAST
 _FETCH_PAST = RAG_FETCH_PAST_FAST if _FAST_PROFILE else RAG_FETCH_PAST
 _MAX_TOOL_CALLS = MAX_TOOL_CALLS_FAST if _FAST_PROFILE else MAX_TOOL_CALLS
 _MAX_AUTONOMOUS_STEPS = MAX_AUTONOMOUS_STEPS_FAST if _FAST_PROFILE else MAX_AUTONOMOUS_STEPS
-_SYSTEM_PROMPT_BASE = (SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT) + (
-    "\nWhen reporting the contents of a dependency manifest, copy each requirement exactly as written, "
-    "including version operators, version numbers, extras and markers. Keep unversioned entries unversioned."
-)
+_SYSTEM_PROMPT_BASE = SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT
 _SUMMARY_CAP_PER_TURN = max(0, SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN)
 
 
@@ -180,57 +176,22 @@ class CodingAgent:
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
-        # Buffer the initial response instead of streaming it directly.
-        # This lets us inspect whether the model emitted tool-call narration
-        # (preamble before a JSON tool call) and strip it before anything
-        # reaches the client.  Chunks are replayed as-is when no tool calls
-        # were found; a single clean chunk is sent when tools fired.
-        _stream_chunks: list[str] = []
-        _buf_cb = (lambda chunk: _stream_chunks.append(chunk)) if self._on_text_chunk else None
-        greeting_requested = _GREETING_REQUEST_RE.fullmatch(user_message.strip()) is not None
+        # Request streaming transport, but publish only the final answer.
+        _buf_cb = (lambda chunk: None) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
             on_text_chunk=_buf_cb,
             model=MODEL_SMART,
-            system="Reply directly with a friendly greeting." if greeting_requested else self._build_system_prompt(),
+            system=self._build_system_prompt(),
             messages=self.history,
-            tools=[] if greeting_requested else TOOL_SCHEMAS,
+            tools=available_tool_schemas(),
         )
         response = _normalize_response(response)
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
 
-        has_tool_calls = any(getattr(b, "type", "") == "tool_use" for b in response.content)
-        if self._on_text_chunk and _stream_chunks:
-            if not has_tool_calls:
-                # Simple response with no tools: replay the buffered chunks.
-                # Strip any narration that slipped through (e.g. when the JSON
-                # extraction failed because the model used non-standard syntax).
-                full = _strip_tool_narration(_strip_xml_blocks("".join(_stream_chunks)))
-                if full:
-                    self._on_text_chunk(full)
-            else:
-                # Any text alongside a tool call is preamble, not the answer.
-                # The actual answer comes from _continue() after tools execute.
-                # Discard everything — don't send anything to the client here.
-                pass
-
         text_content = _strip_tool_narration(_extract_text(response))
         self._last_user_message = user_message
         self._last_ai_response = text_content
-
-        if text_content:
-            self._fire_and_forget(
-                self._persist_exchange(user_message=user_message, ai_message=text_content)
-            )
-        else:
-            tools_called = [b.name for b in response.content if getattr(b, "type", "") == "tool_use"]
-            if tools_called:
-                self._fire_and_forget(
-                    self._persist_exchange(
-                        user_message=user_message,
-                        ai_message=f"[Agent responded with tool calls: {', '.join(tools_called)}]",
-                    )
-                )
 
         self.history.append({"role": "assistant", "content": response.content})
         self._last_timings_ms = {
@@ -289,29 +250,22 @@ class CodingAgent:
 
     async def _continue(self) -> ModelResponse:
         t_model0 = asyncio.get_running_loop().time()
-        # Buffer the stream exactly like chat() so that narration preamble before
-        # a raw JSON tool call is not sent to the terminal before we know whether
-        # there are tool calls in the response.  If the response has tool calls,
-        # we discard the buffered chunks (the real answer comes after tool execution).
-        # If there are no tool calls, we replay the clean chunks to the terminal.
-        _cont_chunks: list[str] = []
-        _cont_buf_cb = (lambda chunk: _cont_chunks.append(chunk)) if self._on_text_chunk else None
+        # Keep candidate text private until the tool loop returns a final answer.
+        _cont_buf_cb = (lambda chunk: None) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
             on_text_chunk=_cont_buf_cb,
             model=MODEL_FAST,
-            system=self._build_system_prompt(),
+            system=self._build_system_prompt() + (
+                "\nCurrent user request: " + self._last_user_message
+                + "\nContinue this request using the tool results. Complete every requested action "
+                "before returning the final answer. Reading input alone does not complete a request "
+                "to create or modify a file."
+            ),
             messages=self.history,
-            tools=TOOL_SCHEMAS,
+            tools=available_tool_schemas(),
         )
         response = _normalize_response(response)
-        has_tool_calls = any(getattr(b, "type", "") == "tool_use" for b in response.content)
-        if self._on_text_chunk and _cont_chunks:
-            if not has_tool_calls:
-                full = _strip_tool_narration(_strip_xml_blocks("".join(_cont_chunks)))
-                if full:
-                    self._on_text_chunk(full)
-            # else: discard — narration preamble before a tool call must not reach the user
         self._last_timings_ms["model_continue"] = round((asyncio.get_running_loop().time() - t_model0) * 1000.0, 1)
         self._last_ai_response = _extract_text(response)
         self.history.append({"role": "assistant", "content": response.content})
@@ -322,9 +276,17 @@ class CodingAgent:
 
         for iteration in range(1, _MAX_TOOL_CALLS + 1):
             if response.stop_reason != "tool_use":
-                return TaskOutcome(response=_extract_text(response), reason="done", was_streamed=True)
+                text = _strip_tool_narration(_strip_xml_blocks(_extract_text(response)))
+                if self._on_text_chunk and text:
+                    self._on_text_chunk(text)
+                return TaskOutcome(response=text, reason="done", was_streamed=bool(self._on_text_chunk))
 
             tool_use_blocks = [b for b in response.content if getattr(b, "type", "") == "tool_use"]
+            # Later calls may contain arguments guessed before the first result is known.
+            # Keep only the first call in both execution and the model's history.
+            tool_use_blocks = tool_use_blocks[:1]
+            response.content = tool_use_blocks
+            self.history[-1]["content"] = tool_use_blocks
             self._autonomous_steps += len(tool_use_blocks)
             if self._autonomous_steps > _MAX_AUTONOMOUS_STEPS:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
@@ -335,7 +297,7 @@ class CodingAgent:
                     on_tool_result(block.name, result)
                 return block.id, result
 
-            pairs = await asyncio.gather(*(_run_tool(b) for b in tool_use_blocks))
+            pairs = [await _run_tool(block) for block in tool_use_blocks]
             results_by_id: dict[str, dict] = dict(pairs)
 
             tool_results: list[dict] = []
@@ -348,6 +310,7 @@ class CodingAgent:
                     {
                         "type": "tool_result",
                         "tool_use_id": block.id,
+                        "tool_name": block.name,
                         "content": json.dumps(result, ensure_ascii=False),
                         "is_error": not result.get("success", True),
                     }
@@ -376,75 +339,23 @@ class CodingAgent:
                     f"\n[agentic loop] Reached max tool calls ({_MAX_TOOL_CALLS}). Stopping and returning current response.",
                     flush=True,
                 )
-                return TaskOutcome(response=_extract_text(response), reason="limit_reached", was_streamed=True)
+                return TaskOutcome(
+                    response="The task could not be completed within the available step budget.",
+                    reason="limit_reached", was_streamed=False,
+                )
 
             response = await self._continue()
 
-        return TaskOutcome(response=_extract_text(response), reason="limit_reached", was_streamed=True)
+        return TaskOutcome(
+            response="The task could not be completed within the available step budget.",
+            reason="limit_reached",
+            was_streamed=False,
+        )
 
     async def run_task(self, user_message: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
         self._on_text_chunk = on_text_chunk
-
-        requirements_request = _REQUIREMENTS_REQUEST.fullmatch(user_message.strip())
-        if requirements_request:
-            result = await asyncio.to_thread(security.call, "read_file", path="requirements.txt")
-            if on_tool_result:
-                on_tool_result("read_file", result)
-            reply = result.get("content", result.get("error", "Unable to read requirements.txt."))
-            if result.get("success") and requirements_request.group("explain"):
-                entries = []
-                descriptions = {}
-                notes = {}
-                for entry in reply.splitlines():
-                    match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", entry.strip())
-                    if not match:
-                        continue
-                    name = match.group()
-                    entries.append((entry, name))
-                    try:
-                        info = metadata(name)
-                    except PackageNotFoundError:
-                        notes[name] = ""
-                        continue
-                    summary = info.get("Summary") or ""
-                    descriptions[name] = summary
-                    notes[name] = summary
-                    if len(summary.split()) < 3:
-                        notes[name] += " " + str(info.get("Description") or info.get_payload() or "")[:2300]
-
-                if entries:
-                    explanation = await _call_with_retry(
-                        self.client,
-                        model=MODEL_SMART,
-                        system=(
-                            "Return only a JSON object mapping each supplied package name to one short "
-                            "sentence explaining its purpose. Preserve the keys. Use the supplied local "
-                            "package metadata as reference material. Do not guess project-specific uses."
-                        ),
-                        messages=[{"role": "user", "content": json.dumps(notes, ensure_ascii=False)}],
-                        tools=[],
-                    )
-                    answer = _extract_text(explanation).strip()
-                    try:
-                        generated = json.loads(answer.removeprefix("```json").removesuffix("```").strip())
-                    except ValueError:
-                        generated = {}
-                    if isinstance(generated, dict):
-                        for name in notes:
-                            description = generated.get(name)
-                            if isinstance(description, str) and description.strip():
-                                descriptions[name] = " ".join(description.split())
-                reply = "\n".join(
-                    f"{entry} — {descriptions.get(name) or 'Package description unavailable.'}"
-                    for entry, name in entries
-                )
-            self.history.append({"role": "user", "content": user_message})
-            self.history.append({"role": "assistant", "content": [TextBlock(type="text", text=reply)]})
-            self._last_user_message = user_message
-            self._last_ai_response = reply
-            return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
         if _is_simple_greeting(user_message):
             reply = "hello"
@@ -463,7 +374,11 @@ class CodingAgent:
             return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
         response = await self.chat(user_message, use_rag=_should_use_rag(user_message))
-        return await self._agentic_loop(response, on_tool_result)
+        outcome = await self._agentic_loop(response, on_tool_result)
+        if outcome.reason == "done" and outcome.response:
+            self._last_ai_response = outcome.response
+            self._fire_and_forget(self._persist_exchange(user_message, outcome.response))
+        return outcome
 
     async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
         combined: list[dict] = self._pending_tool_outputs + [{"type": "text", "text": f"Human reply: {user_reply}"}]
@@ -472,7 +387,13 @@ class CodingAgent:
         self._on_text_chunk = on_text_chunk
         self.history.append({"role": "user", "content": combined})
         response = await self._continue()
-        return await self._agentic_loop(response, on_tool_result)
+        outcome = await self._agentic_loop(response, on_tool_result)
+        if outcome.reason == "done" and outcome.response:
+            self._last_ai_response = outcome.response
+            self._fire_and_forget(self._persist_exchange(
+                self._last_user_message + "\nAdditional input: " + user_reply, outcome.response
+            ))
+        return outcome
 
     def get_history_length(self) -> int:
         return len(self.history) // 2
@@ -564,6 +485,7 @@ def _history_to_ollama_messages(history: list[dict]) -> list[dict]:
                         "role": "tool",
                         "content": block.get("content", ""),
                         "tool_call_id": block.get("tool_use_id"),
+                        "tool_name": block.get("tool_name", ""),
                     }
                 )
             elif block_type == "text":
@@ -889,6 +811,11 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             "keep_alive": OLLAMA_KEEP_ALIVE,
         }
 
+        if "options" in kwargs:
+            payload["options"] = kwargs["options"]
+        if "format" in kwargs:
+            payload["format"] = kwargs["format"]
+
         text_parts: list[str] = []
         tool_calls: list[ToolUseBlock] = []
 
@@ -1037,6 +964,14 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                                 input=args if isinstance(args, dict) else {},
                             )
                         )
+
+                        schema = next((schema for schema in tools if schema["name"] == fn.get("name")), None)
+                        if schema and isinstance(args, dict) and all(
+                            key in args for key in schema["input_schema"].get("required", [])
+                        ):
+                            # Ollama emitted a complete action. Close this generation before
+                            # the model guesses subsequent actions without the tool result.
+                            return ModelResponse(content=[tool_calls[-1]], stop_reason="tool_use")
 
             # Drain pending_safe + stream_buf: extract tool calls, flush the rest.
             to_drain = pending_safe + stream_buf
@@ -1245,26 +1180,8 @@ def _extract_text(response: ModelResponse) -> str:
     return _strip_xml_blocks(raw)
 
 
-# A listing is already answered by the file itself. Leave analysis and multi-step requests to the model.
-_REQUIREMENTS_REQUEST = re.compile(
-    r"(?:(?:hi|hello|hey)[\s,!]+)?(?:please\s+)?(?:read|show|list|print|display)\s+"
-    r"(?:the\s+(?:contents|requirements)\s+(?:of|in)\s+)?`?(?:\./)?requirements\.txt`?"
-    r"(?:\s+and\s+(?:(?:tell|show)\s+me\s+(?:what\s+it\s+contains|its\s+contents)|"
-    r"(?P<explain>(?:explain|describe)\s+(?:what\s+each\s+(?:package|dependency)\s+"
-    r"(?:is\s+used\s+for|does)|the\s+purpose\s+of\s+each\s+(?:package|dependency)))))?[.!?]*",
-    re.IGNORECASE,
-)
-
 _GREETING_RE = re.compile(
     r"^\s*(?:hi|hello|hey|howdy|good\s+(?:morning|afternoon|evening))[\s!.?]*$",
-    re.IGNORECASE,
-)
-
-# Match standalone requests, so a greeting before a coding task still allows tools.
-_GREETING_REQUEST_RE = re.compile(
-    r"(?:(?:hi|hello|hey)[!., ]+)?(?:please\s+)?"
-    r"(?:(?:reply|respond)\s+with|give\s+me|send\s+me)\s+"
-    r"(?:(?:one|a)\s+)?(?:(?:short|brief|friendly)\s+)*greeting[.!?]*",
     re.IGNORECASE,
 )
 
