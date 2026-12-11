@@ -17,8 +17,8 @@ Usage: python -m pytest test_main.py -v
 """
 
 import unittest
+import asyncio
 import threading
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agent.core import CodingAgent, TaskOutcome
@@ -164,14 +164,14 @@ class TestSimpleTextResponse(AgentTestBase):
 
         self.mock_security.call.assert_not_called()
 
-    async def test_generic_prompt_skips_rag(self):
+    async def test_generic_prompt_checks_memory(self):
         self.mock_api.side_effect = [_text_response("Here is the answer.")]
 
         await self.agent.run_task("What is the answer?")
 
-        self.mock_memory.search_corrections.assert_not_called()
-        self.mock_memory.search_knowledge.assert_not_called()
-        self.mock_memory.search_conversations.assert_not_called()
+        self.mock_memory.search_corrections.assert_called_once()
+        self.mock_memory.search_knowledge.assert_called_once()
+        self.mock_memory.search_conversations.assert_called_once()
 
     async def test_memory_prompt_uses_rag(self):
         self.mock_api.side_effect = [_text_response("Here is the answer.")]
@@ -182,22 +182,46 @@ class TestSimpleTextResponse(AgentTestBase):
         self.assertEqual(self.mock_memory.search_knowledge.call_count, 1)
         self.assertEqual(self.mock_memory.search_conversations.call_count, 1)
 
-    async def test_persist_does_not_block_response(self):
+    async def test_private_correction_stays_in_session(self):
+        self.mock_api.side_effect = [_text_response("Understood.")]
+        session_id = self.agent.session_id
+        await self.agent.run_task("Correction pour cette conversation uniquement : le badge du projet Orion est vert.")
+        self.mock_memory.save_correction.assert_called_once()
+        self.assertEqual(self.mock_memory.save_correction.call_args.args[-1], session_id)
+        self.mock_memory.correct_user_fact.assert_not_called()
+
+    async def test_external_memory_change_clears_stale_history(self):
+        previous_session = self.agent.session_id
+        self.agent.history = [{"role": "user", "content": "forgotten fact"}]
+        self.mock_memory.revision = 1
+        self.mock_api.side_effect = [_text_response("No record.")]
+        await self.agent.run_task("What do you know now?")
+        self.assertNotEqual(self.agent.session_id, previous_session)
+        self.assertNotIn("forgotten fact", str(self.agent.history))
+
+    async def test_persistence_failure_is_reported(self):
+        self.mock_memory.save_exchange.side_effect = OSError("disk full")
+        self.mock_api.side_effect = [_text_response("The answer is 42.")]
+        with self.assertRaisesRegex(OSError, "disk full"):
+            await self.agent.run_task("What is the answer?")
+
+    async def test_response_waits_for_persistence(self):
         gate = threading.Event()
+        entered = threading.Event()
 
         def slow_save(*args, **kwargs):
-            gate.wait(timeout=1.0)
+            entered.set()
+            assert gate.wait(timeout=3.0)
 
         self.mock_memory.save_exchange.side_effect = slow_save
         self.mock_api.side_effect = [_text_response("The answer is 42.")]
-
-        started = time.perf_counter()
-        outcome = await self.agent.run_task("What is the answer?")
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        task = asyncio.create_task(self.agent.run_task("What is the answer?"))
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert not task.done()
         gate.set()
-
+        outcome = await task
         self.assertEqual(outcome.reason, "done")
-        self.assertLess(elapsed_ms, 300.0)
+        self.mock_memory.save_exchange.assert_called_once()
 
 
 class TestGreetingFastPath(AgentTestBase):

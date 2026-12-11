@@ -11,6 +11,10 @@ Messages are exchanged as JSON.
   â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     {"message": "your task or reply here"}   â€” start a task or reply to needs_input
     {"command": "reset"}                     â€” clear agent history and active plan
+    {"command": "memories"}                  — list shared project facts
+    {"command": "edit_memory", "id": "...", "content": "..."} — edit a fact
+    {"command": "forget_memory", "id": "..."} — delete a fact
+    {"command": "correct", "correction": "..."} — correct the last answer
     {"command": "stats"}                     â€” request memory statistics
 
   Server â†’ Client  (streamed during execution)
@@ -237,6 +241,36 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 )
                 continue
 
+            if command == "correct":
+                correction = frame.get("correction", "")
+                if not isinstance(correction, str) or not correction.strip():
+                    await websocket.send_text(json.dumps({"type": "error", "message": "Correction text required."}))
+                    continue
+                await agent.learn_correction(correction.strip())
+                await websocket.send_text(json.dumps({"type": "info", "message": "Correction saved."}))
+                continue
+
+            if command == "memories":
+                facts = await asyncio.to_thread(agent.memory.list_user_facts)
+                await websocket.send_text(json.dumps({"type": "memories", "data": facts}, ensure_ascii=False))
+                continue
+
+            if command == "edit_memory":
+                try:
+                    fact = await asyncio.to_thread(agent.memory.edit_user_fact, frame.get("id", ""), frame.get("content", ""))
+                    agent.reset()
+                    await websocket.send_text(json.dumps({"type": "memory_updated", "data": fact}, ensure_ascii=False))
+                except ValueError as exc:
+                    await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+                continue
+
+            if command == "forget_memory":
+                removed = await asyncio.to_thread(agent.memory.forget_user_fact, frame.get("id", ""))
+                if removed:
+                    agent.reset()
+                await websocket.send_text(json.dumps({"type": "memory_forgotten", "removed": removed}))
+                continue
+
             if command == "stats":
                 logger.info("ws_command_stats")
                 stats = await agent.memory_stats()
@@ -401,6 +435,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         except (asyncio.CancelledError, Exception):
                             pass
                         needs_input = False
+                        agent.reset()
                         _pending.clear()
                         try:
                             await websocket.send_text(

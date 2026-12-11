@@ -9,6 +9,7 @@ Three collections:
 import hashlib
 import json
 import os
+import re
 from datetime import datetime
 import uuid
 
@@ -31,6 +32,28 @@ except ImportError:
     _OLLAMA_EF_AVAILABLE = False
 
 from config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
+
+_QUERY_WORDS = {"remember", "correction", "question", "what", "which", "where", "when", "why", "how", "this", "that", "project", "session", "from", "have", "does", "quel", "quelle", "quels", "quelles", "est", "pour", "dans", "avec", "projet", "code", "name", "nom", "the", "des", "une", "les", "notre", "votre", "please", "private", "phrase", "information", "fact"}
+
+
+def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
+    """Use named anchors or shared topic words to exclude unrelated memories."""
+    words = re.findall(r"\b[\w-]+\b", query)
+    identifiers = {w.casefold() for w in words
+                   if (any(c.isdigit() for c in w) or (w[:1].isupper() and len(w) > 3))
+                   and w.casefold() not in _QUERY_WORDS}
+    topic_words = {w.casefold() for w in words if len(w) >= 4 and w.casefold() not in _QUERY_WORDS}
+    documents, distances, metadata = results["documents"][0], results["distances"][0], results["metadatas"][0]
+    kept = []
+    for doc, distance, meta in zip(documents, distances, metadata):
+        doc_words = {w.casefold() for w in re.findall(r"\b[\w-]+\b", doc)}
+        if identifiers and not identifiers.intersection(doc_words):
+            continue
+        limit = max_distance if identifiers or topic_words.intersection(doc_words) else 0.30
+        if distance <= limit:
+            kept.append((doc, distance, meta))
+    return ([v[0] for v in kept], [v[1] for v in kept], [v[2] for v in kept])
+
 
 # Word limits used when condensing a dropped exchange into a summary.
 _SUMMARY_Q_WORDS = 40
@@ -95,6 +118,7 @@ class Memory:
 
         # Restore ID from disk so boost_last_exchange() works after a restart.
         self._last_exchange_id: str = self._load_pending_id()
+        self.revision = 0
 
     def _open_collection(self, name: str):
         """
@@ -178,10 +202,14 @@ class Memory:
 
     def _save_pending_id(self, entry_id: str):
         """Atomically persist entry_id so it survives a process crash."""
-        tmp = self._pending_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"id": entry_id, "saved_at": datetime.now().isoformat()}, f)
-        os.replace(tmp, self._pending_file)
+        tmp = self._pending_file + f".{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"id": entry_id, "saved_at": datetime.now().isoformat()}, f)
+            os.replace(tmp, self._pending_file)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     def _clear_pending_id(self):
         """Remove the pending-feedback file after a successful boost (or if stale)."""
@@ -191,22 +219,24 @@ class Memory:
             pass
         self._last_exchange_id = ""
 
-    def search_conversations(self, query: str, n: int = 3) -> list[str]:
+    def search_conversations(self, query: str, n: int = 3, session_id: str | None = None) -> list[str]:
         fetch = max(n, 8)
         try:
             results = self.conversations.query(
                 query_texts=[query],
                 n_results=fetch,
+                where={"session": session_id} if session_id else None,
                 include=["documents", "distances", "metadatas"],
             )
         except Exception:
             return []
         if not results["documents"]:
             return []
+        docs, distances, metadatas = _relevant_results(query, results)
         return _rerank_by_recency(
-            results["documents"][0],
-            results["distances"][0],
-            results["metadatas"][0],
+            docs,
+            distances,
+            metadatas,
             n=n,
             recency_weight=0.25,   # reduced to make room for utility
             utility_weight=0.20,   # validated answers rise above trivial chatter
@@ -227,7 +257,8 @@ class Memory:
             self.knowledge.add(
                 documents=[chunk],
                 ids=[str(uuid.uuid4())],
-                metadatas=[{"source": source, "chunk": i, "content_hash": content_hash}],
+                metadatas=[{"source": source, "chunk": i, "content_hash": content_hash,
+                            "timestamp": datetime.now().isoformat()}],
             )
         return len(chunks)
 
@@ -279,30 +310,105 @@ class Memory:
             ],
         )
 
-    def search_knowledge(self, query: str, n: int = 3) -> list[str]:
+    def search_knowledge(self, query: str, n: int = 3, session_id: str | None = None) -> list[str]:
         fetch = max(n, 8)
         try:
-            results = self.knowledge.query(
-                query_texts=[query],
-                n_results=fetch,
+            shared = self.knowledge.query(
+                query_texts=[query], n_results=fetch,
+                where={"source": {"$ne": "summary"}},
                 include=["documents", "distances", "metadatas"],
             )
+            scoped = None
+            if session_id:
+                scoped = self.knowledge.query(
+                    query_texts=[query], n_results=fetch,
+                    where={"$and": [{"source": "summary"}, {"session": session_id}]},
+                    include=["documents", "distances", "metadatas"],
+                )
         except Exception:
             return []
-        if not results["documents"]:
-            return []
-        # Lower recency weight: knowledge chunks often have no timestamp.
-        return _rerank_by_recency(
-            results["documents"][0],
-            results["distances"][0],
-            results["metadatas"][0],
-            n=n,
-            recency_weight=0.15,
+        docs, distances, metadatas = _relevant_results(query, shared)
+        if scoped is not None:
+            private_docs, private_distances, private_meta = _relevant_results(query, scoped)
+            docs.extend(private_docs)
+            distances.extend(private_distances)
+            metadatas.extend(private_meta)
+        return _rerank_by_recency(docs, distances, metadatas, n=n, recency_weight=0.15)
+
+    def correct_user_fact(self, statement: str):
+        """Replace a project fact and its prior corrections by subject."""
+        match = re.match(
+            r"^(.+?)\s+(?:is now|is|est maintenant|est désormais|est|vaut)\s+([^,.;]+)"
+            r"(?:,\s*(?:replacing|remplaçant)\s+([^.;]+))?",
+            statement.strip(), re.IGNORECASE,
         )
+        if not match:
+            raise ValueError("Correction must state a subject and its new value.")
+        subject, value, replaced = (part.strip() if part else "" for part in match.groups())
+        canonical = f"{subject} is {value}"
+        existing = self.knowledge.get(where={"source": "user_memory"}, include=["documents"])
+        old_ids = [entry_id for entry_id, doc in zip(existing["ids"], existing["documents"])
+                   if doc.casefold().startswith(subject.casefold() + " is ")
+                   or doc.casefold().startswith(subject.casefold() + " est ")]
+        if replaced and old_ids:
+            if not any(replaced.casefold() in doc.casefold() for entry_id, doc in zip(existing["ids"], existing["documents"]) if entry_id in old_ids):
+                raise ValueError("The stated previous value does not match the stored fact.")
+        # Write the replacement first. On failure, the old fact remains available.
+        self.add_document(canonical, source="user_memory")
+        correction_id = self.save_correction(subject, replaced, canonical)
+        if old_ids:
+            self.knowledge.delete(ids=old_ids)
+        previous = self.corrections.get(where={"question": subject}, include=["documents"])
+        stale = [entry_id for entry_id in previous["ids"] if entry_id != correction_id]
+        if stale:
+            self.corrections.delete(ids=stale)
+        self.revision += 1
+        return canonical
+
+    def list_user_facts(self) -> list[dict]:
+        rows = self.knowledge.get(where={"source": "user_memory"}, include=["documents", "metadatas"])
+        return [{"id": entry_id, "content": doc, "scope": "project",
+                 "source": "user_memory", "timestamp": (meta or {}).get("timestamp", "")}
+                for entry_id, doc, meta in zip(rows["ids"], rows["documents"], rows["metadatas"])]
+
+    def edit_user_fact(self, entry_id: str, content: str) -> dict:
+        if not content.strip():
+            raise ValueError("Fact content is required.")
+        row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
+        if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
+            raise ValueError("Unknown project memory ID.")
+        old = row["documents"][0]
+        meta = dict(row["metadatas"][0])
+        meta["timestamp"] = datetime.now().isoformat()
+        self.knowledge.update(ids=[entry_id], documents=[content.strip()], metadatas=[meta])
+        previous = self.corrections.get(include=["documents"])
+        stale = [row_id for row_id, doc in zip(previous["ids"], previous["documents"])
+                 if old.casefold() in doc.casefold()]
+        if stale:
+            self.corrections.delete(ids=stale)
+        self.save_correction(old, old, content.strip())
+        self.revision += 1
+        return {"id": entry_id, "content": content.strip(), "scope": "project"}
+
+    def forget_user_fact(self, entry_id: str) -> bool:
+        row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
+        if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
+            return False
+        content = row["documents"][0]
+        self.knowledge.delete(ids=[entry_id])
+        # Corrections and copied exchanges must not reintroduce the forgotten value.
+        for collection in (self.corrections, self.conversations):
+            rows = collection.get(include=["documents"])
+            ids = [row_id for row_id, doc in zip(rows["ids"], rows["documents"])
+                   if content.casefold() in doc.casefold()]
+            if ids:
+                collection.delete(ids=ids)
+        self.revision += 1
+        return True
 
     # ── Corrections (auto-learning) ────────────────────────────────────────────
 
-    def save_correction(self, question: str, wrong_answer: str, correct_answer: str):
+    def save_correction(self, question: str, wrong_answer: str, correct_answer: str, session_id: str | None = None):
         """
         Save a user correction as verified knowledge.
         This is the core of auto-learning: the AI learns from its mistakes.
@@ -312,17 +418,21 @@ class Memory:
             f"Wrong answer: {wrong_answer}\n"
             f"Correct answer: {correct_answer}"
         )
+        entry_id = str(uuid.uuid4())
         self.corrections.add(
             documents=[doc],
-            ids=[str(uuid.uuid4())],
+            ids=[entry_id],
             metadatas=[{
                 "question": question,
                 "timestamp": datetime.now().isoformat(),
                 "type": "user_correction",
+                "scope": "session" if session_id else "project",
+                "session": session_id or "",
             }],
         )
+        return entry_id
 
-    def search_corrections(self, query: str, n: int = 2) -> list[str]:
+    def search_corrections(self, query: str, n: int = 2, session_id: str | None = None) -> list[str]:
         """Search corrections — always called first, highest priority."""
         fetch = max(n, 20)
         try:
@@ -335,11 +445,26 @@ class Memory:
             return []
         if not results["documents"]:
             return []
-        # High recency weight: the latest correction is the most authoritative.
+        # Keep only the newest correction for an identical original question.
+        docs, distances, metadatas = _relevant_results(query, results)
+        scoped = [(doc, distance, meta) for doc, distance, meta in zip(docs, distances, metadatas)
+                  if (meta or {}).get("scope") != "session" or (meta or {}).get("session") == session_id]
+        docs = [row[0] for row in scoped]
+        distances = [row[1] for row in scoped]
+        metadatas = [row[2] for row in scoped]
+        latest = {}
+        for doc, distance, meta in zip(docs, distances, metadatas):
+            key = (meta or {}).get("question", doc).strip().casefold()
+            if key not in latest or (meta or {}).get("timestamp", "") > (latest[key][2] or {}).get("timestamp", ""):
+                latest[key] = (doc, distance, meta)
+        rows = list(latest.values())
+        docs = [row[0] for row in rows]
+        distances = [row[1] for row in rows]
+        metadatas = [row[2] for row in rows]
         return _rerank_by_recency(
-            results["documents"][0],
-            results["distances"][0],
-            results["metadatas"][0],
+            docs,
+            distances,
+            metadatas,
             n=n,
             recency_weight=0.35,
         )
@@ -447,7 +572,7 @@ class Memory:
 
     # ── Summarisation ──────────────────────────────────────────────────────────
 
-    def summarize_old_exchange(self, exchange_text: str):
+    def summarize_old_exchange(self, exchange_text: str, session_id: str = "default"):
         """
         Compress a conversation exchange that is about to be dropped from the
         active context window into a short digest, then store it in the
@@ -471,7 +596,7 @@ class Memory:
 
         doc = f"[Archived exchange summary]\nQ: {q_summary}\nA: {a_summary}"
 
-        content_hash = hashlib.md5(doc.encode("utf-8")).hexdigest()
+        content_hash = hashlib.md5((session_id + "\0" + doc).encode("utf-8")).hexdigest()
         if self.is_chunk_known(content_hash):
             return  # identical summary already stored
 
@@ -480,6 +605,7 @@ class Memory:
             ids=[str(uuid.uuid4())],
             metadatas=[{
                 "source": "summary",
+                "session": session_id,
                 "timestamp": datetime.now().isoformat(),
                 "content_hash": content_hash,
             }],

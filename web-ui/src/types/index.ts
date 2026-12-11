@@ -27,3 +27,11 @@ export interface WsTelemetry {
   successfulConnects: number
   lastConnectedAt: number | null
 }
+
+export interface MemoryFact {
+  id: string
+  content: string
+  scope: 'project'
+  source: string
+  timestamp: string
+}

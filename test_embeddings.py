@@ -700,7 +700,8 @@ class TestIngestJsonUnit(unittest.TestCase):
         def fake_add_chunks(chunks, source, chunk_indices):
             add_batches.append((source, len(chunks), list(chunk_indices)))
 
-        with patch.object(ingest, "_JSON_FAST_INGEST_THRESHOLD", 2), \
+        with patch.object(ingest, "_JSON_CHECKPOINT_DIR", os.path.join(self.tmp, "ingest_state")), \
+             patch.object(ingest, "_JSON_FAST_INGEST_THRESHOLD", 2), \
              patch.object(mock_mem, "add_chunks", side_effect=fake_add_chunks), \
              patch.object(ingest, "_ingest_chunks") as mock_ingest_chunks:
             ok = ingest.ingest_file(path, mock_mem)

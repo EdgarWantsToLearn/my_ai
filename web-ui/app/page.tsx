@@ -12,6 +12,7 @@ import { UserMessage } from '@/src/components/UserMessage'
 import { ToolCard } from '@/src/components/ToolCard'
 import { InputPromptCard } from '@/src/components/InputPromptCard'
 import { ErrorCard } from '@/src/components/ErrorCard'
+import { MemoryPanel } from '@/src/components/MemoryPanel'
 import { StatusPill } from '@/src/components/StatusPill'
 import { ThinkingRow } from '@/src/components/ThinkingRow'
 
@@ -52,6 +53,7 @@ function StarburstIcon({ size = 36 }: { size?: number }) {
 
 export default function ChatPage() {
   const [greeting, setGreeting] = useState('')
+  const [isMemoryOpen, setIsMemoryOpen] = useState(false)
   useEffect(() => { setGreeting(timeGreeting()) }, [])
 
   // Whether the viewport is below the lg breakpoint (< 1024 px).
@@ -81,7 +83,8 @@ export default function ChatPage() {
   const [activeConvId, setActiveConvId] = useState<string | null>(null)
 
   const {
-    messages, input, setInput,
+    messages, input, setInput, memoryFacts, memoryError,
+    requestMemories, editMemory, forgetMemory,
     wsStatus, agentStatus, wsTelemetry, canSend,
     handleSend, handleInterrupt, handleReset, loadConversation,
     textareaRef, bottomRef, messagesContainerRef,
@@ -187,6 +190,8 @@ export default function ChatPage() {
       {/* ── Main column ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col flex-1 min-w-0 min-h-0 relative">
 
+        {isMemoryOpen && <MemoryPanel facts={memoryFacts} error={memoryError} onRefresh={requestMemories} onEdit={editMemory} onForget={forgetMemory} onClose={() => setIsMemoryOpen(false)} />}
+
         {/* ── Mobile header — rendered via JS state, not CSS breakpoints ──────── */}
         {/*    CSS md: breakpoints are unreliable without a viewport meta tag    */}
         {isMobile && (
@@ -218,6 +223,7 @@ export default function ChatPage() {
               <div className="scale-[0.92] origin-right">
                 <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
               </div>
+              <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="text-xs text-muted" title="Project memory">Memory</button>
               <button
                 onClick={handleReset}
                 title="Reset conversation"
@@ -284,6 +290,7 @@ export default function ChatPage() {
 
           <div className="flex items-center gap-2">
             <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
+            <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="text-xs text-muted" title="Project memory">Memory</button>
             <button
               onClick={handleReset}
               title="Reset conversation"

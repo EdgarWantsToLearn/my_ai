@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { resolveWsUrl, shouldReconnectWsClose } from '@/src/lib/constants'
 import { uid } from '@/src/lib/utils'
-import type { Msg, AgentStatus, WsStatus, WsTelemetry } from '@/src/types'
+import type { Msg, AgentStatus, WsStatus, WsTelemetry, MemoryFact } from '@/src/types'
 
 const BASE_RECONNECT_MS = 200
 const MAX_RECONNECT_MS = 8_000
@@ -16,6 +16,8 @@ function jitteredDelay(attempt: number): number {
 export function useAgent() {
   const [messages, setMessages] = useState<Msg[]>([])
   const [input, setInput] = useState('')
+  const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([])
+  const [memoryError, setMemoryError] = useState('')
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
   const [agentStatus, setAgentStatus] = useState<AgentStatus>('idle')
   const [wsTelemetry, setWsTelemetry] = useState<WsTelemetry>({
@@ -128,6 +130,14 @@ export function useAgent() {
         catch { return }
 
         switch (frame.type) {
+          case 'memories':
+            setMemoryFacts(Array.isArray(frame.data) ? frame.data as MemoryFact[] : [])
+            setMemoryError('')
+            break
+          case 'memory_updated':
+          case 'memory_forgotten':
+            ws.send(JSON.stringify({ command: 'memories' }))
+            break
           case 'text': {
             setAgentStatus('streaming')
             const chunk = String(frame.content ?? '')
@@ -184,6 +194,7 @@ export function useAgent() {
           }
 
           case 'error': {
+            setMemoryError(String(frame.message ?? 'Memory request failed'))
             if (streamIdRef.current) {
               const sid = streamIdRef.current
               setMessages((p) => p.map((m) => m.id === sid ? { ...m, streaming: false } : m))
@@ -255,6 +266,21 @@ export function useAgent() {
     streamIdRef.current = null
   }, [])
 
+  const requestMemories = useCallback(() => {
+    const ws = wsRef.current
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'memories' }))
+  }, [])
+
+  const editMemory = useCallback((id: string, content: string) => {
+    const ws = wsRef.current
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'edit_memory', id, content }))
+  }, [])
+
+  const forgetMemory = useCallback((id: string) => {
+    const ws = wsRef.current
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'forget_memory', id }))
+  }, [])
+
   const canSend =
     wsStatus === 'connected' &&
     agentStatus !== 'thinking' &&
@@ -263,6 +289,11 @@ export function useAgent() {
 
   return {
     messages,
+    memoryFacts,
+    memoryError,
+    requestMemories,
+    editMemory,
+    forgetMemory,
     input,
     setInput,
     wsStatus,

@@ -84,6 +84,25 @@ describe('useAgent', () => {
     expect(result.current.agentStatus).toBe('idle')
   })
 
+  it('lists, edits, and forgets a project memory', () => {
+    const { result } = renderHook(() => useAgent())
+    const ws = MockWebSocket.instances[0]
+    act(() => {
+      ws.open()
+      result.current.requestMemories()
+      ws.emitMessage({ type: 'memories', data: [{ id: 'm1', content: 'port is 8127', scope: 'project', source: 'user_memory', timestamp: '2026-12-12' }] })
+    })
+    expect(result.current.memoryFacts[0].content).toBe('port is 8127')
+    act(() => {
+      result.current.editMemory('m1', 'port is 8128')
+      result.current.forgetMemory('m1')
+      ws.emitMessage({ type: 'memory_forgotten', removed: true })
+    })
+    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'edit_memory', id: 'm1', content: 'port is 8128' })
+    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'forget_memory', id: 'm1' })
+    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'memories' })
+  })
+
   it('sends reset command', () => {
     const { result } = renderHook(() => useAgent())
     const ws = MockWebSocket.instances[0]

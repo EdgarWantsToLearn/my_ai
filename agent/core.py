@@ -31,6 +31,7 @@ from config import (
     SYSTEM_PROMPT_FAST,
 )
 from agent.memory import Memory
+from agent.memory_intent import parse_memory_intent
 from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security, available_tool_schemas
 
 # Exponential backoff delays in seconds (3 retries -> 4 total attempts max).
@@ -135,6 +136,8 @@ class CodingAgent:
         self.history = []
         self.name = AI_NAME
         self.memory = _get_shared_memory()
+        self.session_id = str(uuid.uuid4())
+        self._memory_revision = self.memory.revision
         load_plan()
         self._last_user_message = ""
         self._last_ai_response = ""
@@ -153,9 +156,9 @@ class CodingAgent:
         if use_rag:
             t_retrieve0 = asyncio.get_running_loop().time()
             corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
-                asyncio.to_thread(self.memory.search_corrections, user_message, n=2),
-                asyncio.to_thread(self.memory.search_knowledge, user_message, n=3),
-                asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST),
+                asyncio.to_thread(self.memory.search_corrections, user_message, n=2, session_id=self.session_id),
+                asyncio.to_thread(self.memory.search_knowledge, user_message, n=3, session_id=self.session_id),
+                asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST, session_id=self.session_id),
             )
             retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
 
@@ -166,6 +169,7 @@ class CodingAgent:
                 past_exchanges,
                 memory=self.memory,
                 summary_cap_per_turn=_SUMMARY_CAP_PER_TURN,
+                session_id=self.session_id,
             )
             prune_ms = (asyncio.get_running_loop().time() - t_prune0) * 1000.0
 
@@ -173,6 +177,13 @@ class CodingAgent:
         enriched_message = user_message
         if memory_context:
             enriched_message = f"{memory_context}\n\n---\nUser question: {user_message}"
+        elif use_rag and parse_memory_intent(user_message) is None and _RAG_HINT_RE.search(user_message):
+            enriched_message = (
+                "Memory search found no matching fact for this request. "
+                "Answer only that the specific information is not available; "
+                "do not claim that all memory or previous sessions are inaccessible.\n\n"
+                f"User question: {user_message}"
+            )
 
         self.history.append({"role": "user", "content": enriched_message})
 
@@ -210,6 +221,7 @@ class CodingAgent:
             question=self._last_user_message,
             wrong_answer=self._last_ai_response,
             correct_answer=correct_answer,
+            session_id=self.session_id,
         )
 
     async def learn_positive(self):
@@ -222,6 +234,8 @@ class CodingAgent:
 
     def reset(self):
         self.history = []
+        self.session_id = str(uuid.uuid4())
+        self._memory_revision = self.memory.revision
         self._last_timings_ms = {}
         reset_plan()
 
@@ -240,8 +254,8 @@ class CodingAgent:
 
         task.add_done_callback(_discard_finished)
 
-    async def _persist_exchange(self, user_message: str, ai_message: str) -> None:
-        await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message)
+    async def _persist_exchange(self, user_message: str, ai_message: str, session_id: str) -> None:
+        await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
 
     def _build_system_prompt(self) -> str:
         plan = get_current_plan()
@@ -354,6 +368,10 @@ class CodingAgent:
         )
 
     async def run_task(self, user_message: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
+        if self._memory_revision != self.memory.revision:
+            self.history = []
+            self.session_id = str(uuid.uuid4())
+            self._memory_revision = self.memory.revision
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
         self._on_text_chunk = on_text_chunk
@@ -378,10 +396,21 @@ class CodingAgent:
         outcome = await self._agentic_loop(response, on_tool_result)
         if outcome.reason == "done" and outcome.response:
             self._last_ai_response = outcome.response
-            self._fire_and_forget(self._persist_exchange(user_message, outcome.response))
+            await self._persist_exchange(user_message, outcome.response, self.session_id)
+            intent = parse_memory_intent(user_message)
+            if intent:
+                if intent.action == "remember" and intent.scope == "project":
+                    await asyncio.to_thread(self.memory.add_document, intent.content, "user_memory")
+                elif intent.action == "correct" and intent.scope == "project":
+                    await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
+                elif intent.action == "correct":
+                    await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id)
         return outcome
 
     async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
+        if self._memory_revision != self.memory.revision:
+            self.reset()
+            raise RuntimeError("Memory changed; start a new message to use the updated facts.")
         combined: list[dict] = self._pending_tool_outputs + [{"type": "text", "text": f"Human reply: {user_reply}"}]
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
@@ -391,9 +420,9 @@ class CodingAgent:
         outcome = await self._agentic_loop(response, on_tool_result)
         if outcome.reason == "done" and outcome.response:
             self._last_ai_response = outcome.response
-            self._fire_and_forget(self._persist_exchange(
-                self._last_user_message + "\nAdditional input: " + user_reply, outcome.response
-            ))
+            await self._persist_exchange(
+                self._last_user_message + "\nAdditional input: " + user_reply, outcome.response, self.session_id
+            )
         return outcome
 
     def get_history_length(self) -> int:
@@ -1106,6 +1135,7 @@ async def _prune_context(
     memory=None,
     client=None,
     summary_cap_per_turn: int | None = None,
+    session_id: str | None = None,
 ) -> tuple[list, list, list]:
     available = max_tokens - _SYSTEM_RESERVE
 
@@ -1138,7 +1168,7 @@ async def _prune_context(
             dropped_exchanges = dropped_exchanges[: max(0, summary_cap_per_turn)]
         if dropped_exchanges:
             await asyncio.gather(
-                *(asyncio.to_thread(memory.summarize_old_exchange, dropped) for dropped in dropped_exchanges)
+                *(asyncio.to_thread(memory.summarize_old_exchange, dropped, session_id=session_id or "default") for dropped in dropped_exchanges)
             )
 
     kept_knowledge = []
@@ -1206,7 +1236,7 @@ def _should_use_rag(message: str) -> bool:
     text = (message or "").strip()
     if not text:
         return False
-    return bool(_RAG_HINT_RE.search(text))
+    return not _is_simple_greeting(text)
 
 
 def _normalize_response(response: ModelResponse) -> ModelResponse:
