@@ -388,6 +388,11 @@ class TestIngestFolderUnit(unittest.TestCase):
             "metadatas": [[{"timestamp": "2024-01-01T00:00:00"}]],
             "ids": [["k1"]],
         }
+        knowledge_result = mem.knowledge.query.return_value
+        mem.knowledge.query.side_effect = lambda **kwargs: (
+            {"documents": [[]], "distances": [[]], "metadatas": [[]]}
+            if kwargs.get("where") == {"corrected": True} else knowledge_result
+        )
         mem.corrections.query.return_value = {
             "documents": [["correction hit"]],
             "distances": [[0.0]],

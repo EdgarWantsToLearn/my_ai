@@ -9,6 +9,7 @@ import httpx
 
 from config import (
     AI_NAME,
+    AUTO_RUN_DANGEROUS_TOOLS,
     MAX_AUTONOMOUS_STEPS,
     MAX_AUTONOMOUS_STEPS_FAST,
     MAX_TOOL_CALLS,
@@ -138,7 +139,7 @@ class CodingAgent:
         self.memory = _get_shared_memory()
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
-        load_plan()
+        self._plan = ""
         self._last_user_message = ""
         self._last_ai_response = ""
         self._pending_tool_outputs: list[dict] = []
@@ -146,6 +147,7 @@ class CodingAgent:
         self._on_text_chunk = None
         self._last_timings_ms: dict[str, float] = {}
         self._background_tasks: set[asyncio.Task] = set()
+        self._pending_approval: tuple[str, str, str] | None = None
 
     async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
@@ -233,11 +235,14 @@ class CodingAgent:
         await asyncio.to_thread(self.memory.boost_last_exchange)
 
     def reset(self):
+        if self._pending_approval is not None:
+            security.cancel_approval(self._pending_approval[0], self.session_id)
+            self._pending_approval = None
         self.history = []
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
         self._last_timings_ms = {}
-        reset_plan()
+        self._plan = ""
 
     def _fire_and_forget(self, coro: Awaitable[None]) -> None:
         task = asyncio.create_task(coro)
@@ -254,11 +259,14 @@ class CodingAgent:
 
         task.add_done_callback(_discard_finished)
 
-    async def _persist_exchange(self, user_message: str, ai_message: str, session_id: str) -> None:
-        await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
+    async def _persist_exchange(self, user_message: str, ai_message: str, session_id: str, fact_id: str | None = None) -> None:
+        if fact_id:
+            await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id, fact_id)
+        else:
+            await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
 
     def _build_system_prompt(self) -> str:
-        plan = get_current_plan()
+        plan = self._plan
         if not plan:
             return _SYSTEM_PROMPT_BASE
         return _SYSTEM_PROMPT_BASE + f"\n\n## Active task plan\n{plan}"
@@ -306,8 +314,31 @@ class CodingAgent:
             if self._autonomous_steps > _MAX_AUTONOMOUS_STEPS:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
 
+            block = tool_use_blocks[0]
+            if (block.name in {"write_file", "run_code"} and not AUTO_RUN_DANGEROUS_TOOLS
+                    and security.interactive_confirmation is False):
+                prepared = security.prepare_approval(block.name, self.session_id, **dict(block.input))
+                if prepared.get("success"):
+                    self._pending_approval = (prepared["ticket"], block.id, block.name)
+                    return TaskOutcome(response="", reason="needs_input", question=prepared["question"])
+                self.history.append({"role": "user", "content": [{"type": "tool_result",
+                                     "tool_use_id": block.id, "tool_name": block.name,
+                                     "content": json.dumps(prepared), "is_error": True}]})
+                response = await self._continue()
+                continue
+
             async def _run_tool(block) -> tuple[str, dict]:
-                result = await asyncio.to_thread(security.call, block.name, **dict(block.input))
+                if block.name == "update_plan":
+                    content = str(block.input.get("content", "")).strip()
+                    if content and not re.search(r'\[\s*[x ]?\s*\]', content):
+                        result = {"success": True, "stored": 0}
+                    else:
+                        self._plan = content
+                        result = {"success": True, "stored": len(content)}
+                else:
+                    result = await asyncio.to_thread(security.call, block.name, **dict(block.input))
+                    if block.name == "finish_task" and result.get("done"):
+                        self._plan = ""
                 if on_tool_result is not None:
                     on_tool_result(block.name, result)
                 return block.id, result
@@ -374,7 +405,9 @@ class CodingAgent:
             self._memory_revision = self.memory.revision
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
-        self._on_text_chunk = on_text_chunk
+        intent = parse_memory_intent(user_message)
+        buffered_text: list[str] = []
+        self._on_text_chunk = buffered_text.append if intent and on_text_chunk else on_text_chunk
 
         if _is_simple_greeting(user_message):
             reply = "hello"
@@ -392,26 +425,53 @@ class CodingAgent:
             }
             return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
-        response = await self.chat(user_message, use_rag=_should_use_rag(user_message))
-        outcome = await self._agentic_loop(response, on_tool_result)
-        if outcome.reason == "done" and outcome.response:
-            self._last_ai_response = outcome.response
-            await self._persist_exchange(user_message, outcome.response, self.session_id)
-            intent = parse_memory_intent(user_message)
-            if intent:
-                if intent.action == "remember" and intent.scope == "project":
-                    await asyncio.to_thread(self.memory.add_document, intent.content, "user_memory")
-                elif intent.action == "correct" and intent.scope == "project":
-                    await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
-                elif intent.action == "correct":
-                    await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id)
+        history_before = list(self.history)
+        last_user_before, last_response_before = self._last_user_message, self._last_ai_response
+        try:
+            response = await self.chat(user_message, use_rag=_should_use_rag(user_message))
+            outcome = await self._agentic_loop(response, on_tool_result)
+            if outcome.reason == "done" and outcome.response:
+                self._last_ai_response = outcome.response
+                fact_id = None
+                if intent:
+                    if intent.action == "remember" and intent.scope == "project":
+                        fact_id = await asyncio.to_thread(self.memory.add_user_fact, intent.content)
+                    elif intent.action == "correct" and intent.scope == "project":
+                        await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
+                    elif intent.action == "correct":
+                        await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id)
+                # Project facts are already the durable record. Persisting the
+                # same memory request as a conversation would create a second
+                # write and allow partial success if that write fails.
+                if not intent or intent.scope == "session":
+                    await self._persist_exchange(user_message, outcome.response, self.session_id, fact_id)
+            if intent and on_text_chunk:
+                for chunk in buffered_text:
+                    on_text_chunk(chunk)
+        except Exception:
+            self.history = history_before
+            self._last_user_message = last_user_before
+            self._last_ai_response = last_response_before
+            raise
         return outcome
 
     async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
         if self._memory_revision != self.memory.revision:
             self.reset()
             raise RuntimeError("Memory changed; start a new message to use the updated facts.")
-        combined: list[dict] = self._pending_tool_outputs + [{"type": "text", "text": f"Human reply: {user_reply}"}]
+        if self._pending_approval is not None:
+            ticket, tool_id, tool_name = self._pending_approval
+            approved = user_reply.strip().casefold() in {"yes", "y", "oui", "o"}
+            result = await asyncio.to_thread(security.resolve_approval, ticket, self.session_id, approved)
+            if self._pending_approval is not None and self._pending_approval[0] == ticket:
+                self._pending_approval = None
+            if on_tool_result is not None:
+                on_tool_result(tool_name, result)
+            combined = [{"type": "tool_result", "tool_use_id": tool_id, "tool_name": tool_name,
+                         "content": json.dumps(result, ensure_ascii=False),
+                         "is_error": not result.get("success", False)}]
+        else:
+            combined = self._pending_tool_outputs + [{"type": "text", "text": f"Human reply: {user_reply}"}]
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
         self._on_text_chunk = on_text_chunk

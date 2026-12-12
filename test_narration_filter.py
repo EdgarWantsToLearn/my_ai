@@ -456,7 +456,6 @@ class TestContinueWithToolCallNarrationDiscarded(AgentNarrationTestBase):
         )
         self.mock_api.side_effect = _streaming_api(first, second).side_effect
         self.mock_security.call.side_effect = [
-            {"success": True},                         # update_plan
             {"success": True, "done": True, "summary": "Task complete."},  # finish_task
         ]
 

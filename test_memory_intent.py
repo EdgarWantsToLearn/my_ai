@@ -11,6 +11,8 @@ from agent.memory_intent import parse_memory_intent
     ('Souviens-toi que le port du projet est 8127.', 'remember','project','le port du projet est 8127'),
     ('Garde en mémoire : le port du projet est 8127.', 'remember','project','le port du projet est 8127'),
     ('Pour cette conversation uniquement, retiens le code ORCHID-268.', 'remember','session','le code ORCHID-268'),
+    ('Retiens dans cette conversation seulement : la couleur du projet Nacre est mauve.', 'remember','session','la couleur du projet Nacre est mauve'),
+    ('Retiens seulement dans cette conversation : le code est ROSE-812.', 'remember','session','le code est ROSE-812'),
 ])
 def test_parse_memory_request(message,action,scope,content):
     assert parse_memory_intent(message).action == action
@@ -19,3 +21,22 @@ def test_parse_memory_request(message,action,scope,content):
 
 def test_ordinary_question_is_not_memory_write():
     assert parse_memory_intent('Quel est le nom de code de Veloria ?') is None
+
+
+@pytest.mark.parametrize('message', [
+    'Corrige le fichier main.py',
+    'En fait, explique le test',
+    'Save this file as notes.txt',
+    'Remember the previous plan?',
+])
+def test_non_memory_commands_do_not_write(message):
+    assert parse_memory_intent(message) is None
+
+
+@pytest.mark.parametrize('message,content', [
+    ('Souviens-toi que le rendez-vous est à 14:30', 'le rendez-vous est à 14:30'),
+    ('Remember: the release is 2.3.4', 'the release is 2.3.4'),
+    ('Retiens : la source est https://example.com:8443/path', 'la source est https://example.com:8443/path'),
+])
+def test_memory_values_are_preserved_exactly(message, content):
+    assert parse_memory_intent(message).content == content

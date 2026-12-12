@@ -131,6 +131,40 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
         self.security_patcher.stop()
 
 
+class TestPlanIsolation(AgentTestBase):
+    async def test_plan_and_reset_belong_to_one_agent(self):
+        other = CodingAgent()
+        self.mock_api.side_effect = [
+            _tool_response("plan_1", "update_plan", {"content": "[ ] TASK-593"}),
+            _text_response("Plan stored."),
+        ]
+        await self.agent.run_task("Plan TASK-593")
+        self.assertIn("TASK-593", self.agent._build_system_prompt())
+        self.assertNotIn("TASK-593", other._build_system_prompt())
+        other.reset()
+        self.assertIn("TASK-593", self.agent._build_system_prompt())
+        self.agent.reset()
+        self.assertNotIn("TASK-593", self.agent._build_system_prompt())
+
+
+class TestMemoryConfirmation(AgentTestBase):
+    async def test_failed_memory_write_never_streams_success(self):
+        self.mock_api.side_effect = [_text_response("Saved.")]
+        self.mock_memory.add_user_fact.side_effect = OSError("disk full")
+        streamed = []
+        with self.assertRaises(OSError):
+            await self.agent.run_task("Remember: the release is 2.3.4", on_text_chunk=streamed.append)
+        self.assertEqual(streamed, [])
+
+    async def test_project_memory_has_one_durable_write(self):
+        self.mock_api.side_effect = [_text_response("Saved.")]
+        streamed = []
+        await self.agent.run_task("Remember: the release is 2.3.4", on_text_chunk=streamed.append)
+        self.mock_memory.add_user_fact.assert_called_once_with("the release is 2.3.4")
+        self.mock_memory.save_exchange.assert_not_called()
+        self.assertEqual(streamed, ["Saved."])
+
+
 # ── Test 1: Simple text response ────────────────────────────────────────────────
 
 class TestSimpleTextResponse(AgentTestBase):

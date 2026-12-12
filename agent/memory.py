@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from datetime import datetime
 import uuid
 
@@ -75,6 +76,7 @@ _NEAR_DUPLICATE_THRESHOLD = 0.10
 
 class Memory:
     def __init__(self, persist_dir: str = "data/chroma_db"):
+        self._fact_lock = threading.RLock()
         if chromadb is None or embedding_functions is None:
             raise RuntimeError(
                 "chromadb is required to use Memory. Install project dependencies before running the agent."
@@ -151,7 +153,7 @@ class Memory:
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
-    def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default"):
+    def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default", fact_id: str | None = None):
         """Save a question + answer pair to long-term memory with utility_score=1."""
         doc = f"User: {user_msg}\nAssistant: {ai_msg}"
         entry_id = str(uuid.uuid4())
@@ -162,6 +164,7 @@ class Memory:
                 "session": session_id,
                 "timestamp": datetime.now().isoformat(),
                 "utility_score": 1,
+                **({"fact_id": fact_id} if fact_id else {}),
             }],
         )
         self._last_exchange_id = entry_id
@@ -262,6 +265,16 @@ class Memory:
             )
         return len(chunks)
 
+    def add_user_fact(self, text: str) -> str:
+        """Store one explicit user fact and return its stable identity."""
+        entry_id = str(uuid.uuid4())
+        self.knowledge.add(
+            documents=[text], ids=[entry_id],
+            metadatas=[{"source": "user_memory", "chunk": 0, "content_hash": "",
+                        "timestamp": datetime.now().isoformat()}],
+        )
+        return entry_id
+
     def is_document_known(self, content_hash: str) -> bool:
         """Return True if a document with this MD5 hash is already in the knowledge base."""
         if not content_hash:
@@ -336,33 +349,30 @@ class Memory:
         return _rerank_by_recency(docs, distances, metadatas, n=n, recency_weight=0.15)
 
     def correct_user_fact(self, statement: str):
-        """Replace a project fact and its prior corrections by subject."""
+        """Replace one project fact in place, keeping its stable ID."""
         match = re.match(
-            r"^(.+?)\s+(?:is now|is|est maintenant|est désormais|est|vaut)\s+([^,.;]+)"
-            r"(?:,\s*(?:replacing|remplaçant)\s+([^.;]+))?",
+            r"^(.+?)\s+(?:is now|is|est maintenant|est désormais|est|vaut)\s+(.+?)"
+            r"(?:,\s*(?:replacing|remplaçant)\s+(.+?))?\.?$",
             statement.strip(), re.IGNORECASE,
         )
         if not match:
             raise ValueError("Correction must state a subject and its new value.")
         subject, value, replaced = (part.strip() if part else "" for part in match.groups())
         canonical = f"{subject} is {value}"
-        existing = self.knowledge.get(where={"source": "user_memory"}, include=["documents"])
-        old_ids = [entry_id for entry_id, doc in zip(existing["ids"], existing["documents"])
-                   if doc.casefold().startswith(subject.casefold() + " is ")
-                   or doc.casefold().startswith(subject.casefold() + " est ")]
-        if replaced and old_ids:
-            if not any(replaced.casefold() in doc.casefold() for entry_id, doc in zip(existing["ids"], existing["documents"]) if entry_id in old_ids):
+        with self._fact_lock:
+            existing = self.knowledge.get(where={"source": "user_memory"}, include=["documents", "metadatas"])
+            matches = [(entry_id, doc, meta) for entry_id, doc, meta in zip(existing["ids"], existing["documents"], existing["metadatas"])
+                       if doc.casefold().startswith(subject.casefold() + " is ")
+                       or doc.casefold().startswith(subject.casefold() + " est ")]
+            if len(matches) != 1:
+                raise ValueError("Correction requires exactly one existing project fact for this subject.")
+            entry_id, old, meta = matches[0]
+            if replaced and replaced.casefold() not in old.casefold():
                 raise ValueError("The stated previous value does not match the stored fact.")
-        # Write the replacement first. On failure, the old fact remains available.
-        self.add_document(canonical, source="user_memory")
-        correction_id = self.save_correction(subject, replaced, canonical)
-        if old_ids:
-            self.knowledge.delete(ids=old_ids)
-        previous = self.corrections.get(where={"question": subject}, include=["documents"])
-        stale = [entry_id for entry_id in previous["ids"] if entry_id != correction_id]
-        if stale:
-            self.corrections.delete(ids=stale)
-        self.revision += 1
+            new_meta = dict(meta)
+            new_meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
+            self.knowledge.update(ids=[entry_id], documents=[canonical], metadatas=[new_meta])
+            self.revision += 1
         return canonical
 
     def list_user_facts(self) -> list[dict]:
@@ -374,41 +384,35 @@ class Memory:
     def edit_user_fact(self, entry_id: str, content: str) -> dict:
         if not content.strip():
             raise ValueError("Fact content is required.")
-        row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
-        if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
-            raise ValueError("Unknown project memory ID.")
-        old = row["documents"][0]
-        meta = dict(row["metadatas"][0])
-        meta["timestamp"] = datetime.now().isoformat()
-        self.knowledge.update(ids=[entry_id], documents=[content.strip()], metadatas=[meta])
-        previous = self.corrections.get(include=["documents"])
-        stale = [row_id for row_id, doc in zip(previous["ids"], previous["documents"])
-                 if old.casefold() in doc.casefold()]
-        if stale:
-            self.corrections.delete(ids=stale)
-        self.save_correction(old, old, content.strip())
-        self.revision += 1
+        with self._fact_lock:
+            row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
+            if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
+                raise ValueError("Unknown project memory ID.")
+            meta = dict(row["metadatas"][0])
+            meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
+            self.knowledge.update(ids=[entry_id], documents=[content.strip()], metadatas=[meta])
+            self.revision += 1
         return {"id": entry_id, "content": content.strip(), "scope": "project"}
 
     def forget_user_fact(self, entry_id: str) -> bool:
         row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
         if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
             return False
-        content = row["documents"][0]
         self.knowledge.delete(ids=[entry_id])
-        # Corrections and copied exchanges must not reintroduce the forgotten value.
-        for collection in (self.corrections, self.conversations):
-            rows = collection.get(include=["documents"])
-            ids = [row_id for row_id, doc in zip(rows["ids"], rows["documents"])
-                   if content.casefold() in doc.casefold()]
-            if ids:
-                collection.delete(ids=ids)
+        # Delete only corrections explicitly linked to this fact. Conversation
+        # records and unrelated corrections have independent ownership.
+        linked = self.corrections.get(where={"fact_id": entry_id})
+        if linked["ids"]:
+            self.corrections.delete(ids=linked["ids"])
+        exchanges = self.conversations.get(where={"fact_id": entry_id})
+        if exchanges["ids"]:
+            self.conversations.delete(ids=exchanges["ids"])
         self.revision += 1
         return True
 
     # ── Corrections (auto-learning) ────────────────────────────────────────────
 
-    def save_correction(self, question: str, wrong_answer: str, correct_answer: str, session_id: str | None = None):
+    def save_correction(self, question: str, wrong_answer: str, correct_answer: str, session_id: str | None = None, fact_id: str | None = None):
         """
         Save a user correction as verified knowledge.
         This is the core of auto-learning: the AI learns from its mistakes.
@@ -428,6 +432,7 @@ class Memory:
                 "type": "user_correction",
                 "scope": "session" if session_id else "project",
                 "session": session_id or "",
+                **({"fact_id": fact_id} if fact_id else {}),
             }],
         )
         return entry_id
@@ -441,12 +446,19 @@ class Memory:
                 n_results=fetch,
                 include=["documents", "distances", "metadatas"],
             )
+            corrected = self.knowledge.query(
+                query_texts=[query], n_results=fetch,
+                where={"corrected": True},
+                include=["documents", "distances", "metadatas"],
+            )
         except Exception:
-            return []
-        if not results["documents"]:
             return []
         # Keep only the newest correction for an identical original question.
         docs, distances, metadatas = _relevant_results(query, results)
+        fact_docs, fact_distances, fact_metadatas = _relevant_results(query, corrected)
+        docs.extend(fact_docs)
+        distances.extend(fact_distances)
+        metadatas.extend(fact_metadatas)
         scoped = [(doc, distance, meta) for doc, distance, meta in zip(docs, distances, metadatas)
                   if (meta or {}).get("scope") != "session" or (meta or {}).get("session") == session_id]
         docs = [row[0] for row in scoped]

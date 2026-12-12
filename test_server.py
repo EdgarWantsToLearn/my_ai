@@ -64,6 +64,95 @@ def test_ws_done_flow():
     assert frames[2]["type"] == "done"
 
 
+@pytest.mark.parametrize("raw", ['[]', '{"message": 17}', '{"command": {}}', '{"message": ""}'])
+def test_invalid_frame_is_recoverable(raw):
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_text(raw)
+            error = ws.receive_json()
+            assert error["type"] == "error"
+            assert error["reason"] == "invalid_frame"
+            ws.send_json({"message": "hello", "request_id": "next-1"})
+            frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+            assert frames[-1]["type"] == "done"
+            assert all(frame["request_id"] == "next-1" for frame in frames)
+
+
+def test_agent_exception_returns_public_error_without_secret():
+    class BrokenAgent(FakeAgent):
+        async def run_task(self, *args, **kwargs):
+            raise RuntimeError("secret-internal-value")
+    with patch.object(server, "CodingAgent", BrokenAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_json({"message": "break", "request_id": "failure-1"})
+            error = ws.receive_json()
+            assert error["type"] == "error" and error["request_id"] == "failure-1"
+            assert "secret-internal-value" not in str(error)
+
+
+def test_queue_overload_rejects_new_request_without_dropping_oldest():
+    with patch.object(server, "CodingAgent", SlowResetAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_MAX_PENDING_FRAMES", 1), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_json({"message": "slow", "request_id": "running"})
+            ws.send_json({"message": "queued", "request_id": "queued"})
+            ws.send_json({"message": "rejected", "request_id": "rejected"})
+            seen = []
+            while len(seen) < 3:
+                event = ws.receive_json()
+                if event["type"] in {"done", "error"}:
+                    seen.append(event)
+            assert any(event["type"] == "error" and event["request_id"] == "rejected"
+                       and event["reason"] == "overloaded" for event in seen)
+            assert any(event["type"] == "done" and event["request_id"] == "queued" for event in seen)
+
+
+def test_output_limit_is_terminal_and_connection_recovers():
+    with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_MAX_OUTPUT_BYTES", 1), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_json({"message": "hello", "request_id": "large-1"})
+            first = ws.receive_json()
+            assert first["type"] == "error" and first["reason"] == "output_limit"
+            assert first["request_id"] == "large-1"
+            ws.send_json({"command": "stats"})
+            assert ws.receive_json()["type"] == "stats"
+
+
+def test_timeout_has_request_id_and_connection_recovers():
+    class SometimesSlow(FakeAgent):
+        async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
+            if user_text == "slow":
+                await asyncio.sleep(.2)
+            return await super().run_task(user_text, on_tool_result, on_text_chunk)
+    with patch.object(server, "CodingAgent", SometimesSlow), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_REQUEST_TIMEOUT_SECONDS", .05), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client().websocket_connect("/ws") as ws:
+            ws.send_json({"message": "slow", "request_id": "slow-1"})
+            first = ws.receive_json()
+            assert first["type"] == "error" and first["reason"] == "timeout"
+            assert first["request_id"] == "slow-1"
+            ws.send_json({"message": "hello", "request_id": "fast-2"})
+            frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+            assert frames[-1]["type"] == "done" and frames[-1]["request_id"] == "fast-2"
+
+
+def test_two_connections_do_not_generate_concurrently():
+    state = {"active": 0, "peak": 0}
+    class CountingAgent(FakeAgent):
+        async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await asyncio.sleep(.1)
+            state["active"] -= 1
+            return SimpleNamespace(reason="done", response="ok", was_streamed=False, question="")
+    with patch.object(server, "CodingAgent", CountingAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
+        with _make_client() as client:
+            with client.websocket_connect("/ws") as a, client.websocket_connect("/ws") as b:
+                a.send_json({"message": "one", "request_id": "A"})
+                b.send_json({"message": "two", "request_id": "B"})
+                assert a.receive_json()["type"] == "done"
+                assert b.receive_json()["type"] == "done"
+    assert state["peak"] == 1
+
+
 def test_ws_needs_input_then_continue():
     with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:

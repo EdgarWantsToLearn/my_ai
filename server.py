@@ -2,7 +2,7 @@
 server.py â€” FastAPI WebSocket gateway for CodingAgent.
 
 Start with:
-    uvicorn server:app --reload
+    python server.py
 
 Each WebSocket connection (/ws) gets its own dedicated CodingAgent instance.
 Messages are exchanged as JSON.
@@ -49,7 +49,11 @@ Messages are exchanged as JSON.
 import asyncio
 import json
 import logging
+import re
 import time
+import uuid
+import weakref
+import threading
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
@@ -136,8 +140,54 @@ app.add_middleware(
 _STOP = object()
 _MAX_WS_RECV_FRAMES = 32
 _MAX_PENDING_FRAMES = 100
+_MAX_INPUT_CHARS = 16_384
+_MAX_OUTPUT_BYTES = 64 * 1024
+_MAX_OUTPUT_FRAMES = 128
+_REQUEST_TIMEOUT_SECONDS = 120.0
+_gpu_semaphores: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_gpu_semaphores_lock = threading.Lock()
+_KNOWN_COMMANDS = frozenset({"reset", "correct", "memories", "edit_memory", "forget_memory", "stats", "interrupt"})
 
 logger = logging.getLogger("ai_agent.server")
+
+
+def _gpu_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    with _gpu_semaphores_lock:
+        if loop not in _gpu_semaphores:
+            _gpu_semaphores[loop] = asyncio.Semaphore(1)
+        return _gpu_semaphores[loop]
+
+
+def _decode_client_frame(raw: str) -> tuple[dict, str | None]:
+    """Validate the outer WebSocket frame before any field access."""
+    if len(raw) > _MAX_INPUT_CHARS:
+        return {"request_id": uuid.uuid4().hex}, "Frame too large."
+    try:
+        frame = json.loads(raw)
+    except json.JSONDecodeError:
+        frame = {"message": raw}
+    if not isinstance(frame, dict):
+        return {"request_id": uuid.uuid4().hex}, "Expected a JSON object."
+    request_id = frame.get("request_id")
+    if request_id is None:
+        request_id = uuid.uuid4().hex
+    elif not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request_id):
+        return {"request_id": uuid.uuid4().hex}, "Invalid request_id."
+    frame["request_id"] = request_id
+    command = frame.get("command")
+    message = frame.get("message")
+    if command is not None:
+        if not isinstance(command, str) or command not in _KNOWN_COMMANDS or message is not None:
+            return frame, "Invalid command frame."
+        if command in {"correct", "edit_memory", "forget_memory"}:
+            required = {"correct": ("correction",), "edit_memory": ("id", "content"),
+                        "forget_memory": ("id",)}[command]
+            if any(not isinstance(frame.get(key), str) or not frame[key].strip() for key in required):
+                return frame, "Missing or invalid command field."
+    elif not isinstance(message, str) or not message.strip():
+        return frame, "A non-empty message is required."
+    return frame, None
 
 
 def _origin_hostname(origin: str | None) -> str:
@@ -157,7 +207,7 @@ def _is_origin_allowed(origin: str | None, request_host: str | None) -> bool:
     if origin in CORS_ALLOWED_ORIGINS:
         return True
 
-    # Allow same host across ports (e.g. http://192.168.x.x:3000 -> ws://192.168.x.x:8000)
+    # Allow same host across ports (e.g. http://192.168.x.x:3000 -> ws://192.168.x.x:8001)
     origin_host = _origin_hostname(origin)
     req_host = (request_host or "").split(":", 1)[0].lower()
     return bool(origin_host and req_host and origin_host == req_host)
@@ -224,10 +274,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 break   # client disconnected (sentinel from ws_reader)
 
             # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-            try:
-                frame = json.loads(raw)
-            except json.JSONDecodeError:
-                frame = {"message": raw}
+            frame, frame_error = _decode_client_frame(raw)
+            request_id = frame["request_id"]
+            if frame_error:
+                await websocket.send_text(json.dumps({"type": "error", "reason": "invalid_frame",
+                                                      "message": frame_error, "request_id": request_id}))
+                continue
 
             # â”€â”€ Handle commands â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             command = frame.get("command")
@@ -237,44 +289,58 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 agent.reset()
                 needs_input = False
                 await websocket.send_text(
-                    json.dumps({"type": "info", "message": "Agent history and plan cleared."})
+                    json.dumps({"type": "info", "message": "Agent history and plan cleared.",
+                                "request_id": request_id})
                 )
+                continue
+
+            if command == "interrupt":
+                await websocket.send_text(json.dumps({"type": "error", "reason": "not_running",
+                                                      "message": "No active request to interrupt.",
+                                                      "request_id": request_id}))
                 continue
 
             if command == "correct":
                 correction = frame.get("correction", "")
                 if not isinstance(correction, str) or not correction.strip():
-                    await websocket.send_text(json.dumps({"type": "error", "message": "Correction text required."}))
+                    await websocket.send_text(json.dumps({"type": "error", "message": "Correction text required.",
+                                                                "request_id": request_id}))
                     continue
                 await agent.learn_correction(correction.strip())
-                await websocket.send_text(json.dumps({"type": "info", "message": "Correction saved."}))
+                await websocket.send_text(json.dumps({"type": "info", "message": "Correction saved.",
+                                                          "request_id": request_id}))
                 continue
 
             if command == "memories":
                 facts = await asyncio.to_thread(agent.memory.list_user_facts)
-                await websocket.send_text(json.dumps({"type": "memories", "data": facts}, ensure_ascii=False))
+                await websocket.send_text(json.dumps({"type": "memories", "data": facts,
+                                                      "request_id": request_id}, ensure_ascii=False))
                 continue
 
             if command == "edit_memory":
                 try:
                     fact = await asyncio.to_thread(agent.memory.edit_user_fact, frame.get("id", ""), frame.get("content", ""))
                     agent.reset()
-                    await websocket.send_text(json.dumps({"type": "memory_updated", "data": fact}, ensure_ascii=False))
+                    await websocket.send_text(json.dumps({"type": "memory_updated", "data": fact,
+                                                          "request_id": request_id}, ensure_ascii=False))
                 except ValueError as exc:
-                    await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+                    await websocket.send_text(json.dumps({"type": "error", "message": str(exc),
+                                                          "request_id": request_id}))
                 continue
 
             if command == "forget_memory":
                 removed = await asyncio.to_thread(agent.memory.forget_user_fact, frame.get("id", ""))
                 if removed:
                     agent.reset()
-                await websocket.send_text(json.dumps({"type": "memory_forgotten", "removed": removed}))
+                await websocket.send_text(json.dumps({"type": "memory_forgotten", "removed": removed,
+                                                      "request_id": request_id}))
                 continue
 
             if command == "stats":
                 logger.info("ws_command_stats")
                 stats = await agent.memory_stats()
-                await websocket.send_text(json.dumps({"type": "stats", "data": stats}))
+                await websocket.send_text(json.dumps({"type": "stats", "data": stats,
+                                                      "request_id": request_id}))
                 continue
 
             # â”€â”€ Handle user message â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -284,8 +350,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             # Per-message queue: decouples the sync callbacks (called inside the
             # agent's event-loop coroutines) from async websocket.send_text() calls.
-            queue: asyncio.Queue = asyncio.Queue()
+            queue: asyncio.Queue = asyncio.Queue(maxsize=_MAX_OUTPUT_FRAMES)
             drop_output = False
+            output_overflow = False
+            output_bytes = 0
+
+            def enqueue_output(item: dict) -> None:
+                nonlocal output_overflow, output_bytes
+                encoded_size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                if output_overflow or output_bytes + encoded_size > _MAX_OUTPUT_BYTES or queue.full():
+                    output_overflow = True
+                    return
+                output_bytes += encoded_size
+                queue.put_nowait(item)
 
             # â”€â”€ Streaming callbacks (sync; always invoked from the event loop) â”€
 
@@ -293,7 +370,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 """Forward each streamed text delta to the client immediately."""
                 if drop_output:
                     return
-                queue.put_nowait({"type": "text", "content": delta})
+                enqueue_output({"type": "text", "content": delta, "request_id": request_id})
 
             def on_tool_result(name: str, result: dict) -> None:
                 """Forward tool execution results to the client."""
@@ -303,6 +380,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     "type": "tool",
                     "name": name,
                     "success": result.get("success", True),
+                    "request_id": request_id,
                 }
                 # Include well-known result fields when present; skip internal ones.
                 for key in (
@@ -312,33 +390,43 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     if key in result:
                         msg[key] = result[key]
                 logger.info("ws_tool_result name=%s success=%s", name, msg["success"])
-                queue.put_nowait(msg)
+                enqueue_output(msg)
 
             # â”€â”€ Agent coroutine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
             async def run_agent() -> None:
                 nonlocal needs_input
                 try:
-                    if needs_input:
-                        outcome = await agent.continue_with(
-                            user_text,
-                            on_tool_result=on_tool_result,
-                            on_text_chunk=on_text_chunk,
-                        )
-                    else:
-                        outcome = await agent.run_task(
-                            user_text,
-                            on_tool_result=on_tool_result,
-                            on_text_chunk=on_text_chunk,
-                        )
+                    async with _gpu_semaphore():
+                        if needs_input:
+                            outcome = await agent.continue_with(
+                                user_text,
+                                on_tool_result=on_tool_result,
+                                on_text_chunk=on_text_chunk,
+                            )
+                        else:
+                            outcome = await agent.run_task(
+                                user_text,
+                                on_tool_result=on_tool_result,
+                                on_text_chunk=on_text_chunk,
+                            )
+
+                    if output_overflow:
+                        needs_input = False
+                        agent.reset()
+                        await queue.put({"type": "error", "reason": "output_limit",
+                                         "message": "Response exceeded the output limit.",
+                                         "request_id": request_id})
+                        return
 
                     if outcome.reason == "needs_input":
                         if drop_output:
                             return
                         needs_input = True
-                        queue.put_nowait({
+                        await queue.put({
                             "type": "needs_input",
                             "question": outcome.question,
+                            "request_id": request_id,
                         })
 
                     elif outcome.reason == "circuit_breaker":
@@ -346,9 +434,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             return
                         needs_input = False
                         agent.reset()   # clear history as main.py does
-                        queue.put_nowait({
+                        await queue.put({
                             "type": "error",
                             "reason": "circuit_breaker",
+                            "request_id": request_id,
                             # response may be empty string if the agent had no text output
                             "response": outcome.response,
                             "message": (
@@ -362,27 +451,28 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         if drop_output:
                             return
                         needs_input = False
-                        queue.put_nowait({
+                        await queue.put({
                             "type": "done",
                             "reason": outcome.reason,
+                            "request_id": request_id,
                             # was_streamed=True â†’ text was already sent chunk-by-chunk;
                             # send an empty string so the client does not re-render it.
                             "response": outcome.response if not outcome.was_streamed else "",
                         })
 
                 except Exception as exc:
-                    import traceback
-                    logger.error("agent exception:\n%s", traceback.format_exc())
+                    logger.error("agent_exception type=%s", type(exc).__name__)
                     needs_input = False
-                    queue.put_nowait({
+                    await queue.put({
                         "type": "error",
                         "reason": "exception",
-                        "message": str(exc),
+                        "message": "Backend request failed. Check server logs.",
+                        "request_id": request_id,
                     })
 
                 finally:
                     # Always signal the drainer so it can exit cleanly.
-                    queue.put_nowait(_STOP)
+                    await queue.put(_STOP)
 
             # â”€â”€ Queue drainer coroutine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -404,9 +494,24 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             message_started = time.perf_counter()
             agent_task = asyncio.create_task(run_agent_and_drain())
             interrupted = False
+            timed_out = False
 
             try:
                 while not agent_task.done():
+                    if time.perf_counter() - message_started > _REQUEST_TIMEOUT_SECONDS:
+                        timed_out = True
+                        drop_output = True
+                        agent_task.cancel()
+                        try:
+                            await agent_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        needs_input = False
+                        agent.reset()
+                        await websocket.send_text(json.dumps({"type": "error", "reason": "timeout",
+                                                              "message": "Request timed out.",
+                                                              "request_id": request_id}))
+                        break
                     try:
                         # Safe to cancel: only touches the queue, not the socket.
                         raw2 = await asyncio.wait_for(ws_recv.get(), timeout=0.05)
@@ -424,9 +529,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         f2 = json.loads(raw2)
                     except json.JSONDecodeError:
                         if len(_pending) >= _MAX_PENDING_FRAMES:
-                            _pending.pop(0)
-                        _pending.append(raw2)
+                            rejected, _ = _decode_client_frame(raw2)
+                            await websocket.send_text(json.dumps({"type": "error", "reason": "overloaded",
+                                                                  "message": "Request queue is full.",
+                                                                  "request_id": rejected["request_id"]}))
+                        else:
+                            _pending.append(raw2)
                         continue
+                    if not isinstance(f2, dict):
+                        f2 = {}
                     if f2.get("command") == "reset":
                         agent_task.cancel()
                         drop_output = True
@@ -439,8 +550,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         _pending.clear()
                         try:
                             await websocket.send_text(
-                                json.dumps({"type": "info", "message": "Agent reset."})
+                                json.dumps({"type": "info", "message": "Agent reset.",
+                                            "request_id": f2.get("request_id") or uuid.uuid4().hex})
                             )
+                            await websocket.send_text(json.dumps({"type": "error", "reason": "reset",
+                                                                  "message": "Request cancelled by reset.",
+                                                                  "request_id": request_id}))
                         except Exception:
                             pass
                         break
@@ -454,8 +569,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         break
                     else:
                         if len(_pending) >= _MAX_PENDING_FRAMES:
-                            _pending.pop(0)
-                        _pending.append(raw2)
+                            rejected, _ = _decode_client_frame(raw2)
+                            await websocket.send_text(json.dumps({"type": "error", "reason": "overloaded",
+                                                                  "message": "Request queue is full.",
+                                                                  "request_id": rejected["request_id"]}))
+                        else:
+                            _pending.append(raw2)
             finally:
                 if not agent_task.done():
                     agent_task.cancel()
@@ -468,10 +587,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 needs_input = False
                 try:
                     await websocket.send_text(
-                        json.dumps({"type": "done", "reason": "interrupted", "response": ""})
+                        json.dumps({"type": "done", "reason": "interrupted", "response": "",
+                                    "request_id": request_id})
                     )
                 except Exception:
                     pass
+
+            if timed_out:
+                logger.warning("ws_request_timeout request_id=%s", request_id)
 
             logger.info(
                 "ws_message_done elapsed_ms=%.1f needs_input=%s",
@@ -484,14 +607,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     except Exception as exc:
         # Unexpected server-side error: inform the client before the socket closes.
+        logger.error("ws_fatal type=%s", type(exc).__name__)
         try:
             await websocket.send_text(
-                json.dumps({"type": "error", "reason": "fatal", "message": str(exc)})
+                json.dumps({"type": "error", "reason": "fatal",
+                            "message": "Backend connection failed. Check server logs.",
+                            "request_id": locals().get("request_id", uuid.uuid4().hex)})
             )
         except Exception:
             pass
 
     finally:
+        agent.reset()
         # Always clean up the reader task regardless of how we exited.
         reader_task.cancel()
         try:

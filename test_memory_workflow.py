@@ -1,6 +1,7 @@
 """Integration checks for isolated memory storage (requires local Ollama embeddings)."""
 import requests
 import pytest
+from concurrent.futures import ThreadPoolExecutor
 from config import OLLAMA_BASE_URL
 from agent.memory import Memory
 
@@ -33,6 +34,41 @@ def test_correction_replaces_old_fact_twice(tmp_path):
     assert len(corrections) == 1 and "SILVER-513" in corrections[0]
     assert "COBALT-731" not in " ".join(memory.search_knowledge("Veloria deployment code"))
 
+
+def test_correction_preserves_version_and_requires_existing_target(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.add_user_fact("the release is 1.0")
+    assert memory.correct_user_fact("the release is now 2.3.4, replacing 1.0") == "the release is 2.3.4"
+    assert [row["content"] for row in memory.list_user_facts()] == ["the release is 2.3.4"]
+    with pytest.raises(ValueError):
+        memory.correct_user_fact("the unknown version is now 9.0")
+    assert [row["content"] for row in memory.list_user_facts()] == ["the release is 2.3.4"]
+
+
+def test_failed_correction_keeps_one_active_value(tmp_path, monkeypatch):
+    memory = Memory(str(tmp_path / "db"))
+    original_id = memory.add_user_fact("the release is 1.0")
+    monkeypatch.setattr(memory.knowledge, "update", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        memory.correct_user_fact("the release is now 2.3.4, replacing 1.0")
+    assert [(row['id'], row['content']) for row in memory.list_user_facts()] == [(original_id, 'the release is 1.0')]
+
+
+def test_concurrent_corrections_do_not_create_two_values(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    fact_id = memory.add_user_fact("the release is 1.0")
+    statements = ["the release is now 2.0, replacing 1.0", "the release is now 3.0, replacing 1.0"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(memory.correct_user_fact, statement) for statement in statements]
+        results = []
+        for future in futures:
+            try:
+                results.append(future.result())
+            except ValueError:
+                pass
+    assert len(results) == 1
+    assert [(row['id'], row['content']) for row in memory.list_user_facts()] == [(fact_id, results[0])]
+
 def test_relevance_and_forget(tmp_path):
     memory = Memory(str(tmp_path / "db"))
     memory.add_document("the server port is 8127", source="user_memory")
@@ -46,6 +82,29 @@ def test_relevance_and_forget(tmp_path):
     assert memory.list_user_facts() == []
     assert memory.search_knowledge("server port") == []
     assert memory.search_corrections("server port") == []
+
+
+def test_forget_preserves_unrelated_conversations_and_corrections(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.save_exchange("What pets do you like?", "I like cats", session_id="B")
+    unrelated_id = memory.save_correction("I like cats", "no", "yes")
+    memory.add_document("cat", source="user_memory")
+    fact_id = memory.list_user_facts()[0]["id"]
+    memory.edit_user_fact(fact_id, "cat is playful")
+    assert memory.forget_user_fact(fact_id)
+    assert memory.conversations.get(where={"session": "B"})["ids"]
+    assert unrelated_id in memory.corrections.get()["ids"]
+    assert memory.corrections.get(where={"fact_id": fact_id})["ids"] == []
+
+
+def test_forget_removes_only_linked_exchange(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    fact_id = memory.add_user_fact("the secret marker is VIOLET-901")
+    memory.save_exchange("Remember VIOLET-901", "Stored.", "A", fact_id=fact_id)
+    memory.save_exchange("Unrelated question", "Unrelated answer", "A")
+    assert memory.forget_user_fact(fact_id)
+    rows = memory.conversations.get(where={"session": "A"}, include=["documents"])
+    assert rows["documents"] == ["User: Unrelated question\nAssistant: Unrelated answer"]
 
 
 def test_private_correction_and_summary_stay_in_session(tmp_path):

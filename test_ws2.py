@@ -20,7 +20,7 @@ def on_open(ws):
 
 if __name__ == "__main__":
     websocket.enableTrace(True)
-    ws = websocket.WebSocketApp("ws://localhost:8000/ws",
+    ws = websocket.WebSocketApp("ws://localhost:8001/ws",
                               header=["Origin: http://localhost:3000"],
                               on_open=on_open,
                               on_message=on_message,

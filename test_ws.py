@@ -13,7 +13,7 @@ import websockets
 
 
 async def main():
-    uri = "ws://localhost:8000/ws"
+    uri = "ws://localhost:8001/ws"
     async with websockets.connect(
         uri,
         additional_headers={"Origin": "http://localhost:3000"},

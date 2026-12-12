@@ -51,7 +51,9 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import uuid
+from copy import deepcopy
 
 from config import AUTO_RUN_DANGEROUS_TOOLS
 
@@ -105,6 +107,11 @@ _PROTECTED_FILES: frozenset[str] = frozenset({
 # Crash-safe plan persistence: written atomically on every update_plan() call,
 # loaded back on startup via load_plan(), cleared by reset_plan() / finish_task().
 _PLAN_FILE: str = os.path.join(PROJECT_ROOT, "data", "active_plan.json")
+_PRIVATE_PATH_PARTS = frozenset({".git", ".venv", "venv", ".claude", "data", "backups"})
+_MAX_READ_BYTES = 16 * 1024
+_file_locks: dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
+_approval_context = threading.local()
 
 
 def _safe_path(raw_path: str) -> str | None:
@@ -119,6 +126,9 @@ def _safe_path(raw_path: str) -> str | None:
     norm_resolved = os.path.normcase(resolved)
     norm_root     = os.path.normcase(PROJECT_ROOT)
     if norm_resolved.startswith(norm_root + os.sep) or norm_resolved == norm_root:
+        parts = os.path.relpath(resolved, PROJECT_ROOT).replace("\\", "/").split("/")
+        if any(part.casefold() in _PRIVATE_PATH_PARTS or part.casefold().startswith(".env") for part in parts):
+            return None
         return resolved
     return None
 
@@ -129,12 +139,19 @@ def _safe_path(raw_path: str) -> str | None:
 _IGNORE_DIRS = frozenset({
     "__pycache__", ".git", ".venv", "venv",
     "chromadb-admin", "chroma_db", "backups", ".claude",
+    "data",
 })
 _IGNORE_EXTS = frozenset({".pyc", ".pyo"})
 
 
-def _build_tree(path: str, prefix: str, lines: list):
+def _build_tree(path: str, prefix: str, lines: list, depth: int = 0, seen: set[str] | None = None):
     """Recursive helper: appends tree lines for one directory level."""
+    if seen is None:
+        seen = set()
+    resolved = os.path.normcase(os.path.realpath(path))
+    if resolved in seen or depth >= 8 or len(lines) >= 500:
+        return
+    seen.add(resolved)
     try:
         # Dirs first, then files — both sorted alphabetically.
         entries = sorted(os.scandir(path), key=lambda e: (e.is_file(), e.name.lower()))
@@ -145,16 +162,20 @@ def _build_tree(path: str, prefix: str, lines: list):
         e for e in entries
         if not (e.is_dir() and e.name in _IGNORE_DIRS)
         and not (e.is_file() and os.path.splitext(e.name)[1] in _IGNORE_EXTS)
+        and _safe_path(e.path) is not None
     ]
 
     for i, entry in enumerate(entries):
+        if len(lines) >= 500:
+            lines.append("... tree limit reached")
+            break
         is_last   = (i == len(entries) - 1)
         connector = r"\-- " if is_last else "+-- "
         label     = entry.name + ("/" if entry.is_dir() else "")
         lines.append(prefix + connector + label)
         if entry.is_dir():
             extension = "    " if is_last else "|   "
-            _build_tree(entry.path, prefix + extension, lines)
+            _build_tree(entry.path, prefix + extension, lines, depth + 1, seen)
 
 
 # ── Docker readiness check ─────────────────────────────────────────────────────
@@ -165,8 +186,7 @@ def _ensure_docker_ready() -> None:
       1. The Docker daemon is reachable  (docker info exits 0), AND
       2. _DOCKER_IMAGE is present locally  (docker image inspect exits 0).
 
-    If the image is absent it is pulled automatically (step 3) before the flag
-    is set. Any failure prints a clear warning to stderr but never raises, so the
+    If the image is absent the tool stays disabled. Any failure prints a clear warning to stderr but never raises, so the
     rest of the application continues to function without code-execution support.
     """
     global _DOCKER_AVAILABLE
@@ -207,31 +227,11 @@ def _ensure_docker_ready() -> None:
         timeout=10,
     )
     if inspect.returncode != 0:
-        # ── Step 3: pull it ───────────────────────────────────────────────────
         print(
-            f"[tools] Docker image '{_DOCKER_IMAGE}' not found locally. Pulling…",
+            f"[tools] Docker image '{_DOCKER_IMAGE}' not found locally. Install it explicitly to enable run_code().",
             file=sys.stderr,
         )
-        try:
-            pull = subprocess.run(
-                ["docker", "pull", _DOCKER_IMAGE],
-                timeout=300,
-            )
-            if pull.returncode != 0:
-                print(
-                    f"[tools] WARNING: Failed to pull '{_DOCKER_IMAGE}'. "
-                    "run_code() will be disabled.",
-                    file=sys.stderr,
-                )
-                return
-            print(f"[tools] '{_DOCKER_IMAGE}' pulled successfully.", file=sys.stderr)
-        except subprocess.TimeoutExpired:
-            print(
-                f"[tools] WARNING: 'docker pull {_DOCKER_IMAGE}' timed out. "
-                "run_code() will be disabled.",
-                file=sys.stderr,
-            )
-            return
+        return
 
     _DOCKER_AVAILABLE = True
 
@@ -282,6 +282,10 @@ def run_code(code: str, language: str = "python") -> dict:
                 "--name",         container_name,
                 "--network=none",
                 "--pids-limit",   "64",
+                "--memory",       "512m",
+                "--cpus",         "1",
+                "--read-only",
+                "--tmpfs",        "/tmp:rw,size=64m",
                 "--security-opt", "no-new-privileges",
                 _DOCKER_IMAGE,
                 "python", "-c", code,
@@ -336,9 +340,13 @@ def read_file(path: str) -> dict:
             ),
         }
     try:
+        if os.path.getsize(safe) > _MAX_READ_BYTES:
+            return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
         with open(safe, "r", encoding="utf-8") as f:
-            content = f.read()
-        return {"success": True, "content": _truncate_output(content)}
+            content = f.read(_MAX_READ_BYTES + 1)
+        if len(content.encode("utf-8")) > _MAX_READ_BYTES:
+            return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
+        return {"success": True, "content": content}
     except FileNotFoundError:
         return {"success": False, "content": f"File not found: {safe}"}
     except Exception as e:
@@ -408,23 +416,42 @@ def write_file(path: str, content: str) -> dict:
             ),
         }
 
+    with _file_locks_guard:
+        lock = _file_locks.setdefault(os.path.normcase(safe), threading.Lock())
     bak_path = None
+    temp_paths: list[str] = []
     try:
-        os.makedirs(os.path.dirname(safe), exist_ok=True)
+        with lock:
+            os.makedirs(os.path.dirname(safe), exist_ok=True)
 
-        # ── Backup existing file ───────────────────────────────────────────────
-        if os.path.isfile(safe):
-            bak_path = safe + ".bak"
-            # Write to a temp name first, then rename — atomic on most OSes.
-            tmp_bak = bak_path + ".tmp"
-            with open(safe, "r", encoding="utf-8") as src, \
-                 open(tmp_bak, "w", encoding="utf-8") as dst:
-                dst.write(src.read())
-            os.replace(tmp_bak, bak_path)
+            if os.path.isfile(safe):
+                bak_path = safe + ".bak"
+                with tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(safe),
+                                                 prefix=".my_ai_backup_", delete=False) as dst:
+                    temp_paths.append(dst.name)
+                    with open(safe, "rb") as src:
+                        while chunk := src.read(65536):
+                            dst.write(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.replace(temp_paths[-1], bak_path)
+                temp_paths.pop()
 
-        # ── Write new content ──────────────────────────────────────────────────
-        with open(safe, "w", encoding="utf-8") as f:
-            f.write(content)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(safe),
+                                             prefix=".my_ai_write_", delete=False) as dst:
+                temp_paths.append(dst.name)
+                dst.write(content.encode("utf-8"))
+                dst.flush()
+                os.fsync(dst.fileno())
+            grant = getattr(_approval_context, "grant", None)
+            if grant is not None:
+                with grant["commit_lock"]:
+                    if grant["cancelled"].is_set() or time.monotonic() > grant["expires"]:
+                        return {"success": False, "error": "Tool approval expired or was cancelled before commit."}
+                    os.replace(temp_paths[-1], safe)
+            else:
+                os.replace(temp_paths[-1], safe)
+            temp_paths.pop()
 
         result = {
             "success": True,
@@ -440,6 +467,12 @@ def write_file(path: str, content: str) -> dict:
 
     except Exception as e:
         return {"success": False, "error": str(e)}
+    finally:
+        for temp_path in temp_paths:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
 
 
 def list_files(directory: str = ".") -> dict:
@@ -460,6 +493,7 @@ def list_files(directory: str = ".") -> dict:
         files = [
             {"name": e.name, "type": "dir" if e.is_dir() else "file"}
             for e in os.scandir(safe)
+            if _safe_path(e.path) is not None
         ]
         return {"success": True, "files": files}
     except Exception as e:
@@ -837,6 +871,9 @@ class SecurityManager:
     }
 
     def __init__(self):
+        self.interactive_confirmation = False
+        self._approvals: dict[str, dict] = {}
+        self._approval_lock = threading.Lock()
         self._registry: dict[str, object] = {
             "scan_project_structure": scan_project_structure,
             "lint_code":              lint_code,
@@ -878,6 +915,8 @@ class SecurityManager:
         if tool_name in self.DANGEROUS:
             if AUTO_RUN_DANGEROUS_TOOLS:
                 self._log_autonomous(tool_name, kwargs)
+            elif not self.interactive_confirmation:
+                return {"success": False, "error": "Tool approval is unavailable in this backend session."}
             elif not self._confirm(tool_name, kwargs):
                 return {"success": False, "error": "Execution denied by user."}
 
@@ -886,6 +925,71 @@ class SecurityManager:
             return self._registry[tool_name](**kwargs)
         except Exception as e:
             return {"success": False, "error": f"Tool raised an unexpected error: {e}"}
+
+    def prepare_approval(self, tool_name: str, session_id: str, **kwargs) -> dict:
+        """Prepare one bounded, session-owned invocation without executing it."""
+        if tool_name not in self.DANGEROUS or tool_name not in self._registry:
+            return {"success": False, "error": "This tool cannot request approval."}
+        path_error = self._check_paths(tool_name, kwargs)
+        if path_error:
+            return {"success": False, "error": path_error}
+        if tool_name == "write_file":
+            content = kwargs.get("content")
+            if not isinstance(content, str) or len(content.encode("utf-8")) > 16 * 1024:
+                return {"success": False, "error": "Proposed file content exceeds the 16 KiB approval limit."}
+            detail = f"Path: {kwargs.get('path')}\nProposed content:\n{content}"
+        elif tool_name == "run_code":
+            code = kwargs.get("code")
+            if not isinstance(code, str) or len(code.encode("utf-8")) > 4 * 1024:
+                return {"success": False, "error": "Proposed code exceeds the 4 KiB approval limit."}
+            detail = f"Language: {kwargs.get('language', 'python')}\nCode:\n{code}"
+        else:
+            detail = repr(kwargs)
+        ticket = uuid.uuid4().hex
+        grant = {"session": session_id, "tool": tool_name, "args": deepcopy(kwargs),
+                 "expires": time.monotonic() + 120.0, "cancelled": threading.Event(),
+                 "commit_lock": threading.Lock(), "state": "pending"}
+        with self._approval_lock:
+            self._approvals[ticket] = grant
+        return {"success": True, "ticket": ticket,
+                "question": f"Approve {tool_name} for this request?\n{detail}\nReply yes or no within 120 seconds."}
+
+    def resolve_approval(self, ticket: str, session_id: str, approved: bool) -> dict:
+        """Consume a prepared invocation once, using only its captured arguments."""
+        with self._approval_lock:
+            grant = self._approvals.get(ticket)
+            if grant is None or grant["session"] != session_id or grant["state"] != "pending":
+                return {"success": False, "error": "Unknown or already used tool approval."}
+            if grant["cancelled"].is_set() or time.monotonic() > grant["expires"]:
+                self._approvals.pop(ticket, None)
+                return {"success": False, "error": "Tool approval expired or was cancelled."}
+            grant["state"] = "running"
+        try:
+            if not approved:
+                return {"success": False, "error": "Execution denied by user."}
+            path_error = self._check_paths(grant["tool"], grant["args"])
+            if path_error:
+                return {"success": False, "error": path_error}
+            _approval_context.grant = grant
+            try:
+                return self._registry[grant["tool"]](**deepcopy(grant["args"]))
+            except Exception as exc:
+                return {"success": False, "error": f"Tool raised an unexpected error: {exc}"}
+            finally:
+                _approval_context.grant = None
+        finally:
+            with self._approval_lock:
+                self._approvals.pop(ticket, None)
+
+    def cancel_approval(self, ticket: str, session_id: str) -> None:
+        with self._approval_lock:
+            grant = self._approvals.get(ticket)
+        if grant is not None and grant["session"] == session_id:
+            with grant["commit_lock"]:
+                grant["cancelled"].set()
+            with self._approval_lock:
+                if grant["state"] == "pending":
+                    self._approvals.pop(ticket, None)
 
     # ── Internal helpers ───────────────────────────────────────────────────────
 

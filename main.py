@@ -10,6 +10,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt
 from agent.core import CodingAgent
+from agent.tools import security
 from agent.memory import Memory
 from config import AI_NAME, MAX_AUTONOMOUS_STEPS
 from ingest import ingest_file, ingest_url, _SUPPORTED_EXTS, _iter_supported_files
@@ -203,6 +204,7 @@ def _render_tool_result(tool_name: str, result: dict) -> None:
 
 
 async def main():
+    security.interactive_confirmation = True
     print_welcome()
     agent = CodingAgent()
 

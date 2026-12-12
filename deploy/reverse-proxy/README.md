@@ -16,7 +16,7 @@
 1. Access without auth => denied.
 2. Access from non-allowlisted IP => denied.
 3. Access with auth and allowlisted IP => allowed.
-4. Direct `http://<host>:8000/ws` from LAN => refused (backend local-only).
+4. Direct `ws://<host>:8001/ws` from LAN => refused (backend local-only).
 
 ## Optional shared token
 If you set `WS_SHARED_TOKEN` in backend environment, clients (or proxy) must send matching header:

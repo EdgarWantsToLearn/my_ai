@@ -50,18 +50,6 @@ function Stop-ProcessTree {
   }
 }
 
-function Stop-ChromaContainer {
-  try {
-    & docker stop my_ai_chroma 2>$null | Out-Null
-  } catch {
-  }
-
-  try {
-    & docker rm -f my_ai_chroma 2>$null | Out-Null
-  } catch {
-  }
-}
-
 $cancelHandler = [ConsoleCancelEventHandler]{
   param($sender, $args)
   $args.Cancel = $true
@@ -76,47 +64,26 @@ try {
   Write-Host '==============================================='
   Write-Host ''
 
-  Write-Host '[0/4] Starting Chroma server (Docker)...'
-  Stop-ChromaContainer
-
-  $chromaDataDir = Join-Path $root 'data\chroma_db'
-  if (-not (Test-Path $chromaDataDir)) {
-    New-Item -ItemType Directory -Force -Path $chromaDataDir | Out-Null
-  }
-
-  $dockerPath = ($chromaDataDir -replace '\\', '/')
-  & docker run -d --name my_ai_chroma --rm -p 8000:8000 -v "${dockerPath}:/data" chromadb/chroma:latest | Out-Null
-
-  $backendCommand = 'uvicorn server:app --host 0.0.0.0 --port 8001 --reload'
+  $backendCommand = 'python server.py'
   $frontendCommand = 'npm run dev'
-  $adminCommand = 'npm run dev'
-  $chromaLogsCommand = 'docker logs -f my_ai_chroma'
 
-  Write-Host '[1/4] Starting backend, frontend, Chroma logs, and admin UI in Windows Terminal...'
+  Write-Host '[1/2] Starting backend and frontend in Windows Terminal...'
   $terminalTabs = @(
     @{ Title = 'AI Backend'; Command = $backendCommand; StartingDirectory = $root },
-    @{ Title = 'AI Frontend'; Command = $frontendCommand; StartingDirectory = (Join-Path $root 'web-ui') },
-    @{ Title = 'Chroma Server'; Command = $chromaLogsCommand; StartingDirectory = $root },
-    @{ Title = 'Chroma Admin'; Command = $adminCommand; StartingDirectory = (Join-Path $root 'chromadb-admin') }
+    @{ Title = 'AI Frontend'; Command = $frontendCommand; StartingDirectory = (Join-Path $root 'web-ui') }
   )
   $terminalProcess = Start-WindowsTerminalWindow -Tabs $terminalTabs
   if ($terminalProcess) {
     $script:childProcesses += $terminalProcess
   } else {
     Write-Host '[warn] Windows Terminal was not available; falling back to separate cmd windows.'
-    Write-Host '[1/4] Starting backend (uvicorn server:app)...'
+    Write-Host '[1/2] Starting backend (python server.py)...'
     $script:childProcesses += Start-CmdWindow -Title 'AI Backend' -Command $backendCommand
 
     Start-Sleep -Seconds 2
 
-    Write-Host '[2/4] Starting frontend (npm run dev)...'
+    Write-Host '[2/2] Starting frontend (npm run dev)...'
     $script:childProcesses += Start-CmdWindow -Title 'AI Frontend' -Command $frontendCommand
-
-    Write-Host '[3/4] Starting Chroma server logs...'
-    $script:childProcesses += Start-CmdWindow -Title 'Chroma Server' -Command $chromaLogsCommand
-
-    Write-Host '[4/4] Starting Chroma admin UI (Next.js)...'
-    $script:childProcesses += Start-CmdWindow -Title 'Chroma Admin' -Command $adminCommand
   }
 
   Write-Host ''
@@ -124,8 +91,6 @@ try {
   Write-Host '  Backend:  http://localhost:8001'
   Write-Host '  Frontend: http://localhost:3000'
   Write-Host ("  Chroma DB folder: file:///{0}/data/chroma_db" -f ($root -replace '\\', '/'))
-  Write-Host '  Chroma server:    http://localhost:8000'
-  Write-Host '  Chroma admin UI:   http://localhost:3001'
   Write-Host '  Press Ctrl+C here to stop everything.'
   Write-Host ''
 
@@ -142,6 +107,5 @@ finally {
     Stop-ProcessTree -Process $proc
   }
 
-  Stop-ChromaContainer
   [Console]::remove_CancelKeyPress($cancelHandler)
 }
