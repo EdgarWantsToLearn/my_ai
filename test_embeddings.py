@@ -569,8 +569,14 @@ class TestIngestJsonUnit(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="json_unit_")
+        import ingest
+        self.checkpoint_patcher = patch.object(
+            ingest, "_JSON_CHECKPOINT_DIR", os.path.join(self.tmp, "ingest_state")
+        )
+        self.checkpoint_patcher.start()
 
     def tearDown(self):
+        self.checkpoint_patcher.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_json(self, filename: str, payload) -> str:
@@ -647,7 +653,7 @@ class TestIngestJsonUnit(unittest.TestCase):
         captured_chunks = []
         captured_sources = []
 
-        def fake_ingest_chunks(chunks, source, memory):
+        def fake_ingest_chunks(chunks, source, memory, start_index=0):
             captured_chunks.extend(chunks)
             captured_sources.append(source)
             return len(chunks), 0
@@ -678,7 +684,7 @@ class TestIngestJsonUnit(unittest.TestCase):
 
         batch_sizes = []
 
-        def fake_ingest_chunks(chunks, source, memory):
+        def fake_ingest_chunks(chunks, source, memory, start_index=0):
             batch_sizes.append(len(chunks))
             return len(chunks), 0
 

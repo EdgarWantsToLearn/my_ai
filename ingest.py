@@ -19,6 +19,7 @@ import re
 import csv
 import json
 import hashlib
+import itertools
 import requests
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -48,7 +49,7 @@ _JSON_FAST_INGEST_THRESHOLD = 1000
 # Large JSON datasets are written in smaller chunk batches so embedding writes
 # stay under the Ollama/Chroma request limits.
 _JSON_WRITE_BATCH_SIZE = 1
-_JSON_CHECKPOINT_DIR = os.path.join("data", "ingest_state")
+_JSON_CHECKPOINT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ingest_state")
 _JSON_WRITE_RETRIES = 2
 
 console = Console(highlight=False)
@@ -105,6 +106,47 @@ def _json_ingest_payloads(path: str) -> list[str]:
     else:
         payloads = [json.dumps(data, indent=2, ensure_ascii=False)]
     return [payload for payload in payloads if payload.strip()]
+
+
+def _iter_json_ingest_payloads(path: str):
+    """Stream top-level array records without loading the complete dataset."""
+    with open(path, "r", encoding="utf-8-sig") as stream:
+        buffer = stream.read(65536)
+        first = buffer.lstrip()
+        if not first.startswith("["):
+            yield from _json_ingest_payloads(path)
+            return
+        position = len(buffer) - len(first) + 1
+        decoder = json.JSONDecoder()
+        while True:
+            while True:
+                if position >= len(buffer):
+                    more = stream.read(65536)
+                    if not more:
+                        raise ValueError("Unclosed JSON array")
+                    buffer = buffer[position:] + more
+                    position = 0
+                if buffer[position].isspace() or buffer[position] == ",":
+                    position += 1
+                    continue
+                break
+            if buffer[position] == "]":
+                return
+            while True:
+                try:
+                    item, end = decoder.raw_decode(buffer, position)
+                    break
+                except json.JSONDecodeError:
+                    more = stream.read(65536)
+                    if not more:
+                        raise
+                    buffer = buffer[position:] + more
+                    position = 0
+            yield json.dumps(item, indent=2, ensure_ascii=False)
+            position = end
+            if position > 65536:
+                buffer = buffer[position:]
+                position = 0
 
 
 def _json_checkpoint_path(path: str) -> str:
@@ -264,7 +306,7 @@ def _chunk_text(text: str) -> list[str]:
 
 # ── Chunk-level deduplication (vector similarity) ──────────────────────────────
 
-def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int, int]:
+def _ingest_chunks(chunks: list[str], source: str, memory: Memory, start_index: int = 0) -> tuple[int, int]:
     """
     Store each chunk only if no semantically near-identical chunk already exists
     in the knowledge collection (cosine similarity < 95%).
@@ -296,7 +338,7 @@ def _ingest_chunks(chunks: list[str], source: str, memory: Memory) -> tuple[int,
             skipped += 1
         else:
             new_chunks.append(chunk)
-            new_indices.append(i)
+            new_indices.append(start_index + i)
             added += 1
 
     if duplicate_ids:
@@ -408,6 +450,7 @@ def _report(label: str, added: int, skipped: int):
 def ingest_file(path: str, memory: Memory):
     ext = os.path.splitext(path)[1].lower()
     name = os.path.basename(path)
+    source_identity = os.path.abspath(path) if isinstance(memory, Memory) else name
 
     try:
         if ext == ".pdf":
@@ -415,22 +458,33 @@ def ingest_file(path: str, memory: Memory):
         elif ext in (".txt", ".py", ".md"):
             text = read_txt(path)
         elif ext == ".json":
-            payloads = _json_ingest_payloads(path)
-            if not payloads:
+            initial_stat = os.stat(path)
+            payload_count = sum(1 for _ in _iter_json_ingest_payloads(path))
+            source_stat = os.stat(path)
+            if (initial_stat.st_size, initial_stat.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+                raise RuntimeError("Source JSON changed while counting records")
+            source_signature = (source_stat.st_size, source_stat.st_mtime_ns)
+            if not payload_count:
                 console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
                 return
             start_payload, chunk_offset = _load_json_checkpoint(path)
-            if start_payload >= len(payloads):
+            if start_payload >= payload_count:
                 start_payload = 0
                 chunk_offset = 0
             if start_payload > 0:
                 console.print(
-                    f"[dim]RESUME[/dim] {name} from payload {start_payload + 1}/{len(payloads)}"
+                    f"[dim]RESUME[/dim] {name} from payload {start_payload + 1}/{payload_count}"
                 )
             total_added = total_skipped = 0
-            use_fast_path = len(payloads) > _JSON_FAST_INGEST_THRESHOLD
-            for start in range(start_payload, len(payloads), _JSON_INGEST_BATCH_SIZE):
-                batch_payloads = payloads[start:start + _JSON_INGEST_BATCH_SIZE]
+            use_fast_path = payload_count > _JSON_FAST_INGEST_THRESHOLD
+            payload_iter = iter(_iter_json_ingest_payloads(path))
+            for _ in itertools.islice(payload_iter, start_payload):
+                pass
+            for start in range(start_payload, payload_count, _JSON_INGEST_BATCH_SIZE):
+                current_stat = os.stat(path)
+                if (current_stat.st_size, current_stat.st_mtime_ns) != source_signature:
+                    raise RuntimeError("Source JSON changed during ingestion")
+                batch_payloads = list(itertools.islice(payload_iter, _JSON_INGEST_BATCH_SIZE))
                 chunks: list[str] = []
                 for payload in batch_payloads:
                     chunks.extend(_chunk_text(payload))
@@ -439,12 +493,12 @@ def ingest_file(path: str, memory: Memory):
                 if use_fast_path:
                     console.print(
                         f"[dim]JSON[/dim] {name}: payloads {start + 1}-{start + len(batch_payloads)} "
-                        f"of {len(payloads)} -> {len(chunks)} chunks"
+                        f"of {payload_count} -> {len(chunks)} chunks"
                     )
                     _save_json_checkpoint(path, start, chunk_offset)
                     _write_chunks_with_retry(
                         chunks,
-                        source=name,
+                        source=source_identity,
                         memory=memory,
                         start_index=chunk_offset,
                     )
@@ -452,10 +506,12 @@ def ingest_file(path: str, memory: Memory):
                 else:
                     console.print(
                         f"[dim]JSON[/dim] {name}: payloads {start + 1}-{start + len(batch_payloads)} "
-                        f"of {len(payloads)} -> {len(chunks)} chunks"
+                        f"of {payload_count} -> {len(chunks)} chunks"
                     )
                     _save_json_checkpoint(path, start, chunk_offset)
-                    batch_added, batch_skipped = _ingest_chunks(chunks, source=name, memory=memory)
+                    batch_added, batch_skipped = _ingest_chunks(
+                        chunks, source=source_identity, memory=memory, start_index=chunk_offset,
+                    )
                     total_added += batch_added
                     total_skipped += batch_skipped
                 chunk_offset += len(chunks)
@@ -476,7 +532,7 @@ def ingest_file(path: str, memory: Memory):
             return
 
         chunks = _chunk_text(text)
-        added, skipped = _ingest_chunks(chunks, source=name, memory=memory)
+        added, skipped = _ingest_chunks(chunks, source=source_identity, memory=memory)
         _report(name, added, skipped)
         return True
 
@@ -494,7 +550,7 @@ def ingest_url(url: str, memory: Memory):
             return
 
         chunks = _chunk_text(text)
-        added, skipped = _ingest_chunks(chunks, source=title, memory=memory)
+        added, skipped = _ingest_chunks(chunks, source=url, memory=memory)
         _report(title, added, skipped)
         return True
 
@@ -543,7 +599,10 @@ def _ingest_folder_with_reader(folder: str, memory: Memory):
         by_source: dict[str, list[str]] = defaultdict(list)
         for node in nodes:
             src = node.metadata.get("file_path") or node.metadata.get("file_name") or "unknown"
-            src = os.path.relpath(src, folder) if os.path.isabs(src) else src
+            if isinstance(memory, Memory):
+                src = os.path.realpath(src if os.path.isabs(src) else os.path.join(folder, src))
+            else:
+                src = os.path.relpath(src, folder) if os.path.isabs(src) else src
             by_source[src].append(node.get_content())
         for src, chunks in by_source.items():
             added, skipped = _ingest_chunks(chunks, source=src, memory=memory)

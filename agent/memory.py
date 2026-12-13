@@ -37,6 +37,16 @@ from config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
 _QUERY_WORDS = {"remember", "correction", "question", "what", "which", "where", "when", "why", "how", "this", "that", "project", "session", "from", "have", "does", "quel", "quelle", "quels", "quelles", "est", "pour", "dans", "avec", "projet", "code", "name", "nom", "the", "des", "une", "les", "notre", "votre", "please", "private", "phrase", "information", "fact"}
 
 
+class MemoryUnavailableError(RuntimeError):
+    """The memory store could not answer a search; an empty search is different."""
+
+
+def _document_chunk_id(source: str, chunk_index: int) -> str:
+    """Stable source and position let a replay update the same fragment."""
+    payload = f"{source}\0{chunk_index}".encode("utf-8")
+    return "doc-" + hashlib.sha256(payload).hexdigest()
+
+
 def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
     """Use named anchors or shared topic words to exclude unrelated memories."""
     words = re.findall(r"\b[\w-]+\b", query)
@@ -75,7 +85,9 @@ _NEAR_DUPLICATE_THRESHOLD = 0.10
 
 
 class Memory:
-    def __init__(self, persist_dir: str = "data/chroma_db"):
+    def __init__(self, persist_dir: str | None = None):
+        if persist_dir is None:
+            persist_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "chroma_db")
         self._fact_lock = threading.RLock()
         if chromadb is None or embedding_functions is None:
             raise RuntimeError(
@@ -231,8 +243,8 @@ class Memory:
                 where={"session": session_id} if session_id else None,
                 include=["documents", "distances", "metadatas"],
             )
-        except Exception:
-            return []
+        except Exception as exc:
+            raise MemoryUnavailableError("Conversation search unavailable") from exc
         if not results["documents"]:
             return []
         docs, distances, metadatas = _relevant_results(query, results)
@@ -295,9 +307,9 @@ class Memory:
 
     def add_chunk(self, text: str, source: str, chunk_index: int):
         """Add a single chunk to the knowledge base with a timestamp."""
-        self.knowledge.add(
+        self.knowledge.upsert(
             documents=[text],
-            ids=[str(uuid.uuid4())],
+            ids=[_document_chunk_id(source, chunk_index)],
             metadatas=[{
                 "source": source,
                 "chunk": chunk_index,
@@ -309,10 +321,12 @@ class Memory:
         """Add multiple chunks in one Chroma write."""
         if not texts:
             return
+        if len(texts) != len(chunk_indices):
+            raise ValueError("Every chunk needs a matching index")
         timestamp = datetime.now().isoformat()
-        self.knowledge.add(
+        self.knowledge.upsert(
             documents=texts,
-            ids=[str(uuid.uuid4()) for _ in texts],
+            ids=[_document_chunk_id(source, chunk_index) for chunk_index in chunk_indices],
             metadatas=[
                 {
                     "source": source,
@@ -338,8 +352,8 @@ class Memory:
                     where={"$and": [{"source": "summary"}, {"session": session_id}]},
                     include=["documents", "distances", "metadatas"],
                 )
-        except Exception:
-            return []
+        except Exception as exc:
+            raise MemoryUnavailableError("Knowledge search unavailable") from exc
         docs, distances, metadatas = _relevant_results(query, shared)
         if scoped is not None:
             private_docs, private_distances, private_meta = _relevant_results(query, scoped)
@@ -441,9 +455,12 @@ class Memory:
         """Search corrections — always called first, highest priority."""
         fetch = max(n, 20)
         try:
+            scope_filter = {"$or": [{"scope": {"$ne": "session"}}, {"session": session_id}]} \
+                if session_id else {"scope": {"$ne": "session"}}
             results = self.corrections.query(
                 query_texts=[query],
                 n_results=fetch,
+                where=scope_filter,
                 include=["documents", "distances", "metadatas"],
             )
             corrected = self.knowledge.query(
@@ -451,8 +468,8 @@ class Memory:
                 where={"corrected": True},
                 include=["documents", "distances", "metadatas"],
             )
-        except Exception:
-            return []
+        except Exception as exc:
+            raise MemoryUnavailableError("Correction search unavailable") from exc
         # Keep only the newest correction for an identical original question.
         docs, distances, metadatas = _relevant_results(query, results)
         fact_docs, fact_distances, fact_metadatas = _relevant_results(query, corrected)

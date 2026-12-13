@@ -4,6 +4,11 @@
 # Database — large binary files, regenerated from your documents
 data/chroma_db/
 data/backups/
+data/ingest_state/
+data/last_exchange.json
+data/chroma_db_before_restore*/
+data/chroma_db.restore-*/
+ingest_*.log
 
 # Third-party UI — has its own git repo
 chromadb-admin/

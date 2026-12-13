@@ -68,6 +68,7 @@ class ToolUseBlock:
 class ModelResponse:
     content: list
     stop_reason: str
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -148,6 +149,7 @@ class CodingAgent:
         self._last_timings_ms: dict[str, float] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._pending_approval: tuple[str, str, str] | None = None
+        self._retrieved_turn_index: int | None = None
 
     async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
@@ -165,10 +167,23 @@ class CodingAgent:
             retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
 
             t_prune0 = asyncio.get_running_loop().time()
+            fixed_tokens = _count_tokens_tiktoken(json.dumps(
+                [{"role": "system", "content": self._build_system_prompt()}]
+                + _history_to_ollama_messages(self.history)
+                + [{"role": "user", "content": user_message}], ensure_ascii=False,
+            ))
+            tool_tokens = _count_tokens_tiktoken(json.dumps(
+                _to_ollama_tools(available_tool_schemas()), ensure_ascii=False,
+            ))
+            memory_budget = max(0, min(
+                _TOTAL_BUDGET - _SYSTEM_RESERVE,
+                int(OLLAMA_OPTIONS.get("num_ctx", 4096)) - 512 - fixed_tokens - tool_tokens - 200,
+            ))
             corrections, knowledge_chunks, past_exchanges = await _prune_context(
                 corrections,
                 knowledge_chunks,
                 past_exchanges,
+                max_tokens=memory_budget + _SYSTEM_RESERVE,
                 memory=self.memory,
                 summary_cap_per_turn=_SUMMARY_CAP_PER_TURN,
                 session_id=self.session_id,
@@ -187,6 +202,7 @@ class CodingAgent:
                 f"User question: {user_message}"
             )
 
+        self._retrieved_turn_index = len(self.history)
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
@@ -215,6 +231,7 @@ class CodingAgent:
             "persist": 0.0,
             "total_first": round((asyncio.get_running_loop().time() - t0) * 1000.0, 1),
         }
+        self._last_timings_ms.update(getattr(self.client, "last_request_metrics", {}))
         return response
 
     async def learn_correction(self, correct_answer: str):
@@ -239,6 +256,7 @@ class CodingAgent:
             security.cancel_approval(self._pending_approval[0], self.session_id)
             self._pending_approval = None
         self.history = []
+        self._retrieved_turn_index = None
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
         self._last_timings_ms = {}
@@ -260,16 +278,29 @@ class CodingAgent:
         task.add_done_callback(_discard_finished)
 
     async def _persist_exchange(self, user_message: str, ai_message: str, session_id: str, fact_id: str | None = None) -> None:
-        if fact_id:
-            await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id, fact_id)
-        else:
-            await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
+        started = asyncio.get_running_loop().time()
+        try:
+            if fact_id:
+                await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id, fact_id)
+            else:
+                await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
+        finally:
+            self._last_timings_ms["persist"] = round(
+                self._last_timings_ms.get("persist", 0.0)
+                + (asyncio.get_running_loop().time() - started) * 1000.0, 1,
+            )
 
     def _build_system_prompt(self) -> str:
         plan = self._plan
         if not plan:
             return _SYSTEM_PROMPT_BASE
         return _SYSTEM_PROMPT_BASE + f"\n\n## Active task plan\n{plan}"
+
+    def _clear_retrieved_turn(self) -> None:
+        index = self._retrieved_turn_index
+        if index is not None and index < len(self.history):
+            self.history[index]["content"] = self._last_user_message
+        self._retrieved_turn_index = None
 
     async def _continue(self) -> ModelResponse:
         t_model0 = asyncio.get_running_loop().time()
@@ -289,7 +320,12 @@ class CodingAgent:
             tools=available_tool_schemas(),
         )
         response = _normalize_response(response)
-        self._last_timings_ms["model_continue"] = round((asyncio.get_running_loop().time() - t_model0) * 1000.0, 1)
+        self._last_timings_ms["model_continue"] = round(
+            self._last_timings_ms.get("model_continue", 0.0)
+            + (asyncio.get_running_loop().time() - t_model0) * 1000.0, 1,
+        )
+        for key, value in getattr(self.client, "last_request_metrics", {}).items():
+            self._last_timings_ms[key] = self._last_timings_ms.get(key, 0.0) + value
         self._last_ai_response = _extract_text(response)
         self.history.append({"role": "assistant", "content": response.content})
         return response
@@ -328,6 +364,7 @@ class CodingAgent:
                 continue
 
             async def _run_tool(block) -> tuple[str, dict]:
+                tool_started = asyncio.get_running_loop().time()
                 if block.name == "update_plan":
                     content = str(block.input.get("content", "")).strip()
                     if content and not re.search(r'\[\s*[x ]?\s*\]', content):
@@ -341,6 +378,10 @@ class CodingAgent:
                         self._plan = ""
                 if on_tool_result is not None:
                     on_tool_result(block.name, result)
+                self._last_timings_ms["tools"] = round(
+                    self._last_timings_ms.get("tools", 0.0)
+                    + (asyncio.get_running_loop().time() - tool_started) * 1000.0, 1,
+                )
                 return block.id, result
 
             pairs = [await _run_tool(block) for block in tool_use_blocks]
@@ -448,10 +489,13 @@ class CodingAgent:
             if intent and on_text_chunk:
                 for chunk in buffered_text:
                     on_text_chunk(chunk)
+            if outcome.reason != "needs_input":
+                self._clear_retrieved_turn()
         except Exception:
             self.history = history_before
             self._last_user_message = last_user_before
             self._last_ai_response = last_response_before
+            self._retrieved_turn_index = None
             raise
         return outcome
 
@@ -483,6 +527,9 @@ class CodingAgent:
             await self._persist_exchange(
                 self._last_user_message + "\nAdditional input: " + user_reply, outcome.response, self.session_id
             )
+            self._clear_retrieved_turn()
+        elif outcome.reason != "needs_input":
+            self._clear_retrieved_turn()
         return outcome
 
     def get_history_length(self) -> int:
@@ -509,6 +556,23 @@ def _to_ollama_tools(tool_schemas: list[dict]) -> list[dict]:
             }
         )
     return converted
+
+
+def _fit_ollama_messages(messages: list[dict], tools: list[dict], num_ctx: int) -> list[dict]:
+    """Keep the newest turn within the model window, including tool schemas."""
+    available = num_ctx - 512 - _count_tokens_tiktoken(json.dumps(tools, ensure_ascii=False))
+    kept = list(messages)
+    def cost() -> int:
+        return _count_tokens_tiktoken(json.dumps(kept, ensure_ascii=False))
+    while len(kept) > 2 and cost() > available:
+        next_user = next((index for index in range(2, len(kept))
+                          if kept[index].get("role") == "user"), None)
+        if next_user is None:
+            break
+        del kept[1:next_user]
+    if cost() > available:
+        raise ValueError("Request exceeds the configured model context window.")
+    return kept
 
 
 def _history_to_ollama_messages(history: list[dict]) -> list[dict]:
@@ -893,13 +957,27 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         history = kwargs.get("messages", [])
         tools = kwargs.get("tools", [])
 
+        options = {**OLLAMA_OPTIONS, **(kwargs.get("options") or {})}
+        ollama_tools = _to_ollama_tools(tools)
+        candidate_messages = [{"role": "system", "content": system}] + _history_to_ollama_messages(history)
+        ollama_messages = _fit_ollama_messages(
+            candidate_messages,
+            ollama_tools,
+            int(options.get("num_ctx", 4096)),
+        )
+        client.last_request_metrics = {
+            "estimated_prompt_tokens": _count_tokens_tiktoken(json.dumps(
+                ollama_messages, ensure_ascii=False,
+            )) + _count_tokens_tiktoken(json.dumps(ollama_tools, ensure_ascii=False)),
+            "truncated_messages": len(candidate_messages) - len(ollama_messages),
+        }
         payload = {
             "model": model,
-            "messages": [{"role": "system", "content": system}] + _history_to_ollama_messages(history),
-            "tools": _to_ollama_tools(tools),
+            "messages": ollama_messages,
+            "tools": ollama_tools,
             "stream": bool(on_text_chunk),
             "keep_alive": OLLAMA_KEEP_ALIVE,
-            "options": {**OLLAMA_OPTIONS, **(kwargs.get("options") or {})},
+            "options": options,
         }
 
         if "format" in kwargs:
@@ -907,6 +985,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
 
         text_parts: list[str] = []
         tool_calls: list[ToolUseBlock] = []
+        usage: dict[str, int] = {}
 
         endpoint = f"{client.base_url}/api/chat"
         http_client = _get_http_client()
@@ -931,6 +1010,9 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                     if not line:
                         continue
                     packet = json.loads(line)
+                    if packet.get("done"):
+                        usage = {key: int(packet[key]) for key in ("prompt_eval_count", "eval_count")
+                                 if isinstance(packet.get(key), int)}
                     message = packet.get("message") or {}
 
                     delta = message.get("content") or ""
@@ -1060,7 +1142,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                         ):
                             # Ollama emitted a complete action. Close this generation before
                             # the model guesses subsequent actions without the tool result.
-                            return ModelResponse(content=[tool_calls[-1]], stop_reason="tool_use")
+                            return ModelResponse(content=[tool_calls[-1]], stop_reason="tool_use", usage=usage)
 
             # Drain pending_safe + stream_buf: extract tool calls, flush the rest.
             to_drain = pending_safe + stream_buf
@@ -1090,6 +1172,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                     response=response,
                 )
             packet = response.json()
+            usage = {key: int(packet[key]) for key in ("prompt_eval_count", "eval_count")
+                     if isinstance(packet.get(key), int)}
             message = packet.get("message") or {}
 
             content = message.get("content") or ""
@@ -1140,22 +1224,31 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             blocks.append(TextBlock(type="text", text=text))
         blocks.extend(tool_calls)
 
-        return ModelResponse(content=blocks, stop_reason="tool_use" if tool_calls else "end_turn")
+        return ModelResponse(content=blocks, stop_reason="tool_use" if tool_calls else "end_turn", usage=usage)
 
+    retry_ms = 0.0
     for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
         try:
-            return await _one_attempt()
+            result = await _one_attempt()
+            client.last_request_metrics["retry_ms"] = retry_ms
+            client.last_request_metrics.update(result.usage)
+            return result
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if code not in retry_statuses:
                 raise
             print(f"[retry] Attempt {attempt} failed - HTTP {code}. Retrying in {delay}s...", flush=True)
             await asyncio.sleep(delay)
+            retry_ms += delay * 1000
         except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
             print(f"[retry] Attempt {attempt} failed - {type(exc).__name__}. Retrying in {delay}s...", flush=True)
             await asyncio.sleep(delay)
+            retry_ms += delay * 1000
 
-    return await _one_attempt()
+    result = await _one_attempt()
+    client.last_request_metrics["retry_ms"] = retry_ms
+    client.last_request_metrics.update(result.usage)
+    return result
 
 
 _tiktoken_encoder = None
@@ -1168,9 +1261,9 @@ def _get_encoder():
             import tiktoken
 
             _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
-        except ImportError:
-            pass
-    return _tiktoken_encoder
+        except Exception:
+            _tiktoken_encoder = False
+    return _tiktoken_encoder or None
 
 
 def _count_tokens_tiktoken(text: str) -> int:
@@ -1211,8 +1304,12 @@ async def _prune_context(
     know_costs = raw_counts[n_corr : n_corr + n_know]
     past_costs = raw_counts[n_corr + n_know :]
 
-    kept_corrections = list(corrections)
-    used = sum(corr_costs)
+    kept_corrections = []
+    used = 0
+    for correction, cost in zip(corrections, corr_costs):
+        if used + cost <= available:
+            kept_corrections.append(correction)
+            used += cost
 
     kept_past = []
     for entry, cost in zip(past[:_MAX_PAST], past_costs[:_MAX_PAST]):
@@ -1341,4 +1438,4 @@ def _normalize_response(response: ModelResponse) -> ModelResponse:
             )
         )
 
-    return ModelResponse(content=blocks, stop_reason="tool_use")
+    return ModelResponse(content=blocks, stop_reason="tool_use", usage=response.usage)

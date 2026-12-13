@@ -1,0 +1,78 @@
+"""Local integration gate: requires running Ollama with both configured models."""
+
+import sys
+import tempfile
+import subprocess
+from pathlib import Path
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import MODEL_SMART, OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL, OLLAMA_OPTIONS
+
+
+def check_backend(temp: str) -> None:
+    from fastapi.testclient import TestClient
+    import agent.core as core
+    import server
+    from agent.memory import Memory
+
+    core._shared_memory = Memory(str(Path(temp) / "chroma_db"))
+    headers = {"origin": server.CORS_ALLOWED_ORIGINS[0], "x-agent-token": server.WS_SHARED_TOKEN}
+    with TestClient(server.app) as client:
+        ready = client.get("/ready")
+        assert ready.status_code == 200, ready.json()
+        print("READY", ready.json()["status"], flush=True)
+        with client.websocket_connect("/ws", headers=headers) as ws:
+            ws.send_json({"message": "What is 2 + 3? Reply with the number only.",
+                          "request_id": "integration-check"})
+            answer = ""
+            while True:
+                event = ws.receive_json()
+                assert event.get("request_id") == "integration-check", event
+                answer += str(event.get("content") or event.get("response") or "")
+                if event["type"] in {"done", "error", "needs_input"}:
+                    break
+            assert event["type"] == "done" and "5" in answer, event
+            print("BACKEND_REPLY", answer.strip(), flush=True)
+
+
+def main() -> None:
+    base = OLLAMA_BASE_URL.rstrip("/")
+    response = requests.get(base + "/api/tags", timeout=5)
+    response.raise_for_status()
+    installed = {item["name"] for item in response.json()["models"]}
+    installed |= {name.removesuffix(":latest") for name in installed}
+    missing = {MODEL_SMART, OLLAMA_EMBED_MODEL} - installed
+    if missing:
+        raise RuntimeError(f"Required Ollama models are missing: {sorted(missing)}")
+
+    warm = requests.post(base + "/api/generate", json={"model": MODEL_SMART,
+        "prompt": "Reply READY", "stream": False,
+        "options": {**OLLAMA_OPTIONS, "num_predict": 8}}, timeout=300)
+    warm.raise_for_status()
+    embedding = requests.post(base + "/api/embed", json={
+        "model": OLLAMA_EMBED_MODEL, "input": "backend integration check"}, timeout=300)
+    embedding.raise_for_status()
+    assert embedding.json()["embeddings"]
+
+    # The child process releases Chroma's mmap handles before Windows removes the database.
+    with tempfile.TemporaryDirectory(prefix="my_ai_integration_") as temp:
+        subprocess.run([sys.executable, __file__, "--child", temp], check=True)
+    active = requests.get(base + "/api/ps", timeout=10).json()["models"]
+    model = next((item for item in active if item["name"] == MODEL_SMART), None)
+    if model is None:
+        raise RuntimeError("Configured model was not loaded by the backend")
+    print("MODEL", model["name"], "GPU_BYTES", model.get("size_vram", 0), "TOTAL_BYTES", model["size"])
+
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-ra",
+                    "test_embeddings.py", "test_memory_workflow.py"],
+                   cwd=Path(__file__).resolve().parents[1], check=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--child":
+        check_backend(sys.argv[2])
+    else:
+        main()

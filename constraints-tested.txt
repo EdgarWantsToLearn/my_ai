@@ -1,0 +1,15 @@
+# Direct backend dependencies validated on Windows, Python 3.11.
+python-dotenv==1.2.4
+rich==15.0.0
+chromadb==1.5.9
+pypdf==7.3.1
+requests==2.34.2
+beautifulsoup4==4.15.0
+tiktoken==0.14.0
+flake8==7.5.0
+pylint==4.2.0
+fastapi==0.167.0
+uvicorn==0.56.0
+httpx==0.29.0
+pytest==9.2.0
+ollama==0.6.5

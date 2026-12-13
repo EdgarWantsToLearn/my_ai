@@ -90,7 +90,7 @@ def test_agent_exception_returns_public_error_without_secret():
             assert "secret-internal-value" not in str(error)
 
 
-def test_queue_overload_rejects_new_request_without_dropping_oldest():
+def test_queue_overload_rejects_new_request_without_dropping_oldest(caplog):
     with patch.object(server, "CodingAgent", SlowResetAgent), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_MAX_PENDING_FRAMES", 1), patch.object(server, "_warm_ollama", _noop_warm_ollama):
         with _make_client().websocket_connect("/ws") as ws:
             ws.send_json({"message": "slow", "request_id": "running"})
@@ -104,6 +104,7 @@ def test_queue_overload_rejects_new_request_without_dropping_oldest():
             assert any(event["type"] == "error" and event["request_id"] == "rejected"
                        and event["reason"] == "overloaded" for event in seen)
             assert any(event["type"] == "done" and event["request_id"] == "queued" for event in seen)
+    assert "request_id=rejected reason=overloaded" in caplog.text
 
 
 def test_output_limit_is_terminal_and_connection_recovers():
@@ -117,7 +118,7 @@ def test_output_limit_is_terminal_and_connection_recovers():
             assert ws.receive_json()["type"] == "stats"
 
 
-def test_timeout_has_request_id_and_connection_recovers():
+def test_timeout_has_request_id_and_connection_recovers(caplog):
     class SometimesSlow(FakeAgent):
         async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
             if user_text == "slow":
@@ -132,6 +133,7 @@ def test_timeout_has_request_id_and_connection_recovers():
             ws.send_json({"message": "hello", "request_id": "fast-2"})
             frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
             assert frames[-1]["type"] == "done" and frames[-1]["request_id"] == "fast-2"
+    assert "ws_request_timeout request_id=slow-1" in caplog.text
 
 
 def test_two_connections_do_not_generate_concurrently():

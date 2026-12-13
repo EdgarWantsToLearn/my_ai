@@ -14,6 +14,35 @@ def _ollama_available():
 
 pytestmark = pytest.mark.skipif(not _ollama_available(), reason="Ollama embeddings unavailable")
 
+
+def test_replayed_chunks_are_idempotent_in_chroma(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.add_chunks(["first record", "second record"], "sample.json", [0, 1])
+    memory.add_chunks(["first record", "second record"], "sample.json", [0, 1])
+    assert memory.knowledge.count() == 2
+    stored = memory.knowledge.get(include=["documents"])
+    assert sorted(stored["documents"]) == ["first record", "second record"]
+    memory.add_chunks(["updated first record"], "sample.json", [0])
+    assert memory.knowledge.count() == 2
+    assert "updated first record" in memory.knowledge.get(include=["documents"])["documents"]
+
+
+def test_private_correction_is_ranked_within_its_session(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    documents = [f"Question: Project Vega port?\nCorrect answer: {8000 + i}"
+                 for i in range(25)]
+    documents.append("Question: Project Vega port?\nCorrect answer: 9000")
+    memory.corrections.add(
+        ids=[f"correction-{i}" for i in range(26)],
+        documents=documents,
+        metadatas=[{"question": "Project Vega port?", "scope": "session",
+                    "session": f"other-{i}", "timestamp": "2026-01-01T00:00:00"}
+                   for i in range(25)] + [{"question": "Project Vega port?", "scope": "session",
+                                          "session": "A", "timestamp": "2026-01-02T00:00:00"}],
+    )
+    assert "9000" in " ".join(memory.search_corrections("Project Vega port?", n=1, session_id="A"))
+    assert memory.search_corrections("Project Vega port?", n=1, session_id="B") == []
+
 def test_scope_and_restart(tmp_path):
     path = tmp_path / "db"
     memory = Memory(str(path))

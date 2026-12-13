@@ -38,6 +38,7 @@ OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "20m").strip()
 OLLAMA_OPTIONS = {
     "num_gpu": int(os.getenv("OLLAMA_NUM_GPU", "99")),
     "main_gpu": int(os.getenv("OLLAMA_MAIN_GPU", "0")),
+    "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "4096")),
 }
 
 

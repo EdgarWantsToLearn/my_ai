@@ -58,6 +58,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from agent.core import CodingAgent
@@ -67,7 +68,9 @@ from config import (
     CORS_ALLOWED_ORIGINS,
     DEV_TRUST_ALL_ORIGINS,
     MODEL_FAST,
+    MODEL_SMART,
     OLLAMA_BASE_URL,
+    OLLAMA_EMBED_MODEL,
     OLLAMA_OPTIONS,
     SERVER_HOST,
     SERVER_PORT,
@@ -221,6 +224,43 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+def _memory_ready() -> bool:
+    from agent.core import _get_shared_memory
+    memory = _get_shared_memory()
+    memory.client.heartbeat()
+    memory.conversations.count()
+    memory.knowledge.count()
+    memory.corrections.count()
+    return True
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Report dependency health without exposing stored content or credentials."""
+    from agent.core import _get_http_client
+    state = {"memory": "unavailable", "ollama": "unavailable", "models": "unavailable"}
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_memory_ready), timeout=3)
+        state["memory"] = "ok"
+    except Exception:
+        pass
+    try:
+        response = await _get_http_client().get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3)
+        response.raise_for_status()
+        state["ollama"] = "ok"
+        installed = {item["name"] for item in response.json().get("models", [])}
+        installed |= {name.removesuffix(":latest") for name in installed}
+        if {MODEL_SMART, OLLAMA_EMBED_MODEL} <= installed:
+            state["models"] = "ok"
+        else:
+            state["models"] = "missing"
+    except Exception:
+        pass
+    healthy = all(value == "ok" for value in state.values())
+    return JSONResponse(status_code=200 if healthy else 503,
+                        content={"status": "ready" if healthy else "degraded", "dependencies": state})
+
+
 # â”€â”€ WebSocket endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @app.websocket("/ws")
@@ -277,6 +317,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             frame, frame_error = _decode_client_frame(raw)
             request_id = frame["request_id"]
             if frame_error:
+                logger.warning("ws_request_rejected request_id=%s reason=invalid_frame", request_id)
                 await websocket.send_text(json.dumps({"type": "error", "reason": "invalid_frame",
                                                       "message": frame_error, "request_id": request_id}))
                 continue
@@ -354,6 +395,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             drop_output = False
             output_overflow = False
             output_bytes = 0
+            queue_ms = 0.0
+            request_status = "started"
 
             def enqueue_output(item: dict) -> None:
                 nonlocal output_overflow, output_bytes
@@ -395,9 +438,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # â”€â”€ Agent coroutine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
             async def run_agent() -> None:
-                nonlocal needs_input
+                nonlocal needs_input, queue_ms, request_status
                 try:
+                    queue_started = time.perf_counter()
                     async with _gpu_semaphore():
+                        queue_ms = (time.perf_counter() - queue_started) * 1000.0
                         if needs_input:
                             outcome = await agent.continue_with(
                                 user_text,
@@ -412,6 +457,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             )
 
                     if output_overflow:
+                        request_status = "output_limit"
                         needs_input = False
                         agent.reset()
                         await queue.put({"type": "error", "reason": "output_limit",
@@ -420,6 +466,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         return
 
                     if outcome.reason == "needs_input":
+                        request_status = "needs_input"
                         if drop_output:
                             return
                         needs_input = True
@@ -430,6 +477,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         })
 
                     elif outcome.reason == "circuit_breaker":
+                        request_status = "circuit_breaker"
                         if drop_output:
                             return
                         needs_input = False
@@ -447,6 +495,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         })
 
                     else:
+                        request_status = outcome.reason
                         # "done" or "limit_reached"
                         if drop_output:
                             return
@@ -461,6 +510,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         })
 
                 except Exception as exc:
+                    request_status = "exception"
                     logger.error("agent_exception type=%s", type(exc).__name__)
                     needs_input = False
                     await queue.put({
@@ -530,6 +580,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     except json.JSONDecodeError:
                         if len(_pending) >= _MAX_PENDING_FRAMES:
                             rejected, _ = _decode_client_frame(raw2)
+                            logger.warning("ws_request_rejected request_id=%s reason=overloaded", rejected["request_id"])
                             await websocket.send_text(json.dumps({"type": "error", "reason": "overloaded",
                                                                   "message": "Request queue is full.",
                                                                   "request_id": rejected["request_id"]}))
@@ -539,6 +590,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     if not isinstance(f2, dict):
                         f2 = {}
                     if f2.get("command") == "reset":
+                        request_status = "reset"
                         agent_task.cancel()
                         drop_output = True
                         try:
@@ -560,6 +612,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             pass
                         break
                     if f2.get("command") == "interrupt":
+                        request_status = "interrupted"
                         agent_task.cancel()
                         try:
                             await agent_task
@@ -570,6 +623,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     else:
                         if len(_pending) >= _MAX_PENDING_FRAMES:
                             rejected, _ = _decode_client_frame(raw2)
+                            logger.warning("ws_request_rejected request_id=%s reason=overloaded", rejected["request_id"])
                             await websocket.send_text(json.dumps({"type": "error", "reason": "overloaded",
                                                                   "message": "Request queue is full.",
                                                                   "request_id": rejected["request_id"]}))
@@ -594,12 +648,21 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     pass
 
             if timed_out:
+                request_status = "timeout"
                 logger.warning("ws_request_timeout request_id=%s", request_id)
 
+            timings = agent.get_last_timings() if hasattr(agent, "get_last_timings") else {}
             logger.info(
-                "ws_message_done elapsed_ms=%.1f needs_input=%s",
+                "ws_message_done request_id=%s status=%s elapsed_ms=%.1f queue_ms=%.1f "
+                "retrieve_ms=%s model_ms=%s tool_ms=%s retry_ms=%s persist_ms=%s "
+                "estimated_prompt_tokens=%s prompt_eval_count=%s truncated_messages=%s",
+                request_id, request_status,
                 (time.perf_counter() - message_started) * 1000.0,
-                needs_input,
+                queue_ms, timings.get("retrieve", 0),
+                timings.get("model_first", 0) + timings.get("model_continue", 0),
+                timings.get("tools", 0), timings.get("retry_ms", 0),
+                timings.get("persist", 0), timings.get("estimated_prompt_tokens", 0),
+                timings.get("prompt_eval_count", 0), timings.get("truncated_messages", 0),
             )
 
     except WebSocketDisconnect:
