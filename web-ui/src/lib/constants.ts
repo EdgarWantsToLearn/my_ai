@@ -23,9 +23,8 @@ export function resolveWsUrl(): string {
       window.location.hostname === 'localhost' ||
       window.location.hostname === '127.0.0.1'
 
-    // In local dev the Next.js app runs on :3000 while the backend defaults
-    // to :8001. Point directly at the backend so the browser does not depend
-    // on websocket proxy/rewrite behavior.
+    // On :3000, connect directly to the default backend port. Other local
+    // preview ports use the same-origin /ws rewrite in next.config.ts.
     const wsUrl = new URL(`${protocol}//${window.location.host}/ws`)
     if (isLocalDev && window.location.port === '3000') {
       wsUrl.port = '8001'

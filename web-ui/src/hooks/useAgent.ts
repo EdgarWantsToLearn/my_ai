@@ -28,6 +28,7 @@ export function useAgent() {
   })
 
   const wsRef = useRef<WebSocket | null>(null)
+  const connectRef = useRef<(() => void) | null>(null)
   const streamIdRef = useRef<string | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptsRef = useRef(0)
@@ -75,6 +76,7 @@ export function useAgent() {
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       setWsStatus('connecting')
+      setMemoryError('')
 
       ws.onopen = () => {
         const elapsedMs = Math.round(performance.now() - connectStartedAtRef.current)
@@ -93,6 +95,14 @@ export function useAgent() {
       ws.onclose = (event: CloseEvent) => {
         wsRef.current = null
         clearReconnectTimer()
+        setAgentStatus('idle')
+        setMemoryFacts([])
+        setMemoryError('Memory unavailable while disconnected.')
+        if (streamIdRef.current) {
+          const sid = streamIdRef.current
+          setMessages((p) => p.map((m) => m.id === sid && m.kind === 'ai' ? { ...m, streaming: false } : m))
+          streamIdRef.current = null
+        }
 
         if (manualCloseRef.current) {
           setWsStatus('disconnected')
@@ -212,16 +222,26 @@ export function useAgent() {
       }
     }
 
+    connectRef.current = connect
     connect()
 
     return () => {
       manualCloseRef.current = true
+      connectRef.current = null
       clearReconnectTimer()
       const ws = wsRef.current
       wsRef.current = null
       ws?.close()
     }
   }, [wsUrl])
+
+  const retryConnection = useCallback(() => {
+    if (wsRef.current || !connectRef.current) return
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
+    reconnectTimerRef.current = null
+    reconnectAttemptsRef.current = 0
+    connectRef.current()
+  }, [])
 
   const handleSend = useCallback(() => {
     const text = input.trim()
@@ -269,6 +289,7 @@ export function useAgent() {
   const requestMemories = useCallback(() => {
     const ws = wsRef.current
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'memories' }))
+    else setMemoryError('Memory unavailable while disconnected.')
   }, [])
 
   const editMemory = useCallback((id: string, content: string) => {
@@ -299,6 +320,7 @@ export function useAgent() {
     wsStatus,
     agentStatus,
     wsTelemetry,
+    retryConnection,
     canSend,
     handleSend,
     handleInterrupt,

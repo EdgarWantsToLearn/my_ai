@@ -44,5 +44,14 @@ describe('useConversations', () => {
     })
 
     expect(result.current.conversations).toHaveLength(0)
+    expect(result.current.deletedConversation?.id).toBe(id)
+
+    act(() => {
+      result.current.undoDelete()
+    })
+
+    expect(result.current.conversations).toHaveLength(1)
+    expect(result.current.conversations[0].id).toBe(id)
+    expect(JSON.parse(localStorage.getItem('my_ai_conversations') ?? '[]')).toHaveLength(1)
   })
 })

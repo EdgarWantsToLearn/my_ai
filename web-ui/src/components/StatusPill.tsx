@@ -13,9 +13,9 @@ export function StatusPill({
 }) {
   if (wsStatus === 'connecting') {
     return (
-      <div className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-slate-500 bg-white/4 border border-white/8">
+      <div className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-muted bg-white/4 border border-white/8">
         <Loader2 size={10} className="animate-spin" />
-        Connecting...
+        {telemetry?.reconnectAttempts ? 'Reconnecting...' : 'Connecting...'}
       </div>
     )
   }
@@ -46,19 +46,16 @@ export function StatusPill({
       title={connectHint}
       className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs transition-all duration-500 ${
       active
-        ? 'bg-primary/12 border border-primary/30 text-indigo-300'
+        ? 'bg-primary/12 border border-primary/30 text-primary'
         : 'bg-emerald-500/8 border border-emerald-500/20 text-emerald-300'
     }`}
     >
       <motion.span
-        className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${active ? 'bg-indigo-400' : 'bg-emerald-500'}`}
+        className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${active ? 'bg-primary' : 'bg-emerald-500'}`}
         animate={active ? { opacity: [1, 0.3, 1] } : { opacity: 1 }}
         transition={{ duration: 1.3, repeat: Infinity }}
       />
       {labels[agentStatus]}
-      {agentStatus === 'idle' && telemetry?.lastConnectMs != null && (
-        <span className="text-[10px] opacity-70 ml-1">{telemetry.lastConnectMs}ms</span>
-      )}
     </div>
   )
 }

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUp, RefreshCw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square } from 'lucide-react'
+import { ArrowUp, BookOpen, RotateCcw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square } from 'lucide-react'
 import { SPRING } from '@/src/lib/constants'
 import { useAgent } from '@/src/hooks/useAgent'
 import { useConversations } from '@/src/hooks/useConversations'
@@ -15,6 +15,7 @@ import { ErrorCard } from '@/src/components/ErrorCard'
 import { MemoryPanel } from '@/src/components/MemoryPanel'
 import { StatusPill } from '@/src/components/StatusPill'
 import { ThinkingRow } from '@/src/components/ThinkingRow'
+import { BrandMark } from '@/src/components/BrandMark'
 
 // ── Presentation helpers (no state, no side-effects) ──────────────────────────
 
@@ -24,37 +25,24 @@ function timeGreeting() {
 }
 
 const QUICK_ACTIONS = [
-  { label: '</> Code',  prompt: 'Write a Python function that ' },
-  { label: 'Write',    prompt: 'Write a technical document about ' },
-  { label: 'Learn',    prompt: 'Explain how ' },
-  { label: 'Analyze',  prompt: 'Analyze the project structure and describe what each module does' },
-  { label: 'Debug',    prompt: 'Help me debug: ' },
+  { label: 'Code',  prompt: 'Write a Python function that ' },
+  { label: 'Write', prompt: 'Write a technical document about ' },
+  { label: 'Learn', prompt: 'Explain how ' },
 ]
-
-// 4-pointed sparkle — matches the Claude logo mark silhouette.
-function StarburstIcon({ size = 36 }: { size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 36 36"
-      fill="none"
-      aria-hidden
-    >
-      <path
-        d="M18 0 C12 8,8 12,0 18 C8 24,12 28,18 36 C24 28,28 24,36 18 C28 12,24 8,18 0 Z"
-        fill="var(--accent)"
-      />
-    </svg>
-  )
-}
+const MORE_ACTIONS = [
+  { label: 'Analyze project', prompt: 'Analyze the project structure and describe what each module does' },
+]
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function ChatPage() {
   const [greeting, setGreeting] = useState('')
   const [isMemoryOpen, setIsMemoryOpen] = useState(false)
-  useEffect(() => { setGreeting(timeGreeting()) }, [])
+  const [showMoreActions, setShowMoreActions] = useState(false)
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setGreeting(timeGreeting()))
+    return () => cancelAnimationFrame(frame)
+  }, [])
 
   // Whether the viewport is below the lg breakpoint (< 1024 px).
   // Starts false so the SSR/first-paint uses the desktop (non-overlay) path;
@@ -62,6 +50,17 @@ export default function ChatPage() {
   // both modes, there is no visible flash.
   const [isMobile, setIsMobile] = useState(false)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsMemoryOpen(false)
+        if (isMobile) setIsSidebarOpen(false)
+      }
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [isMobile])
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 1023px)')
@@ -85,16 +84,15 @@ export default function ChatPage() {
   const {
     messages, input, setInput, memoryFacts, memoryError,
     requestMemories, editMemory, forgetMemory,
-    wsStatus, agentStatus, wsTelemetry, canSend,
+    wsStatus, agentStatus, wsTelemetry, canSend, retryConnection,
     handleSend, handleInterrupt, handleReset, loadConversation,
     textareaRef, bottomRef, messagesContainerRef,
   } = useAgent()
 
-  const { conversations, saveConversation, deleteConversation } = useConversations()
+  const { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete } = useConversations()
 
   // Track the active conversation id across renders for the auto-save effect
   const activeConvIdRef = useRef<string | null>(null)
-  activeConvIdRef.current = activeConvId
 
   // ── Auto-save when agent goes idle and there are AI messages ──────────────
   useEffect(() => {
@@ -103,6 +101,7 @@ export default function ChatPage() {
     if (!hasAi) return
     const newId = saveConversation(messages, activeConvIdRef.current)
     if (newId && !activeConvIdRef.current) {
+      activeConvIdRef.current = newId
       setActiveConvId(newId)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -111,14 +110,29 @@ export default function ChatPage() {
   // ── New conversation ───────────────────────────────────────────────────────
   const handleNew = () => {
     saveConversation(messages, activeConvId)
+    activeConvIdRef.current = null
     setActiveConvId(null)
     handleReset()
     if (isMobile) setIsSidebarOpen(false)
   }
 
+  const handleClear = () => {
+    saveConversation(messages, activeConvId)
+    activeConvIdRef.current = null
+    setActiveConvId(null)
+    handleReset()
+  }
+
+  const handleQuickAction = (prompt: string) => {
+    if (input.trim()) return
+    setInput(prompt)
+    textareaRef.current?.focus()
+  }
+
   // ── Select past conversation ───────────────────────────────────────────────
   const handleSelectConv = (conv: { id: string; messages: Parameters<typeof loadConversation>[0] }) => {
     saveConversation(messages, activeConvId)
+    activeConvIdRef.current = conv.id
     loadConversation(conv.messages)
     setActiveConvId(conv.id)
     if (isMobile) setIsSidebarOpen(false)
@@ -137,8 +151,6 @@ export default function ChatPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, bottomRef])
   const showCenteredComposer = messages.length === 0
-  const mobileTopInset = 'env(safe-area-inset-top)'
-  const mobileBottomInset = 'env(safe-area-inset-bottom)'
 
   return (
     /*
@@ -163,12 +175,19 @@ export default function ChatPage() {
         onDelete={(id) => {
           deleteConversation(id)
           if (activeConvId === id) {
+            activeConvIdRef.current = null
             setActiveConvId(null)
             handleReset()
           }
         }}
         onNew={handleNew}
       />
+      {deletedConversation && (
+        <div role="status" className="fixed bottom-4 left-4 z-[60] flex items-center gap-3 rounded-xl border border-white/10 bg-elevated px-4 py-3 text-sm text-foreground shadow-lg">
+          Conversation deleted.
+          <button onClick={undoDelete} className="min-h-11 px-2 font-medium text-primary hover:underline">Undo</button>
+        </div>
+      )}
 
       {/* Backdrop — mobile only, below the drawer (z-40), above the chat (z-10) */}
       <AnimatePresence>
@@ -205,7 +224,9 @@ export default function ChatPage() {
               <button
                 onClick={() => setIsSidebarOpen(true)}
                 title="Open sidebar"
-                className="w-8 h-8 rounded-lg flex items-center justify-center
+                aria-label="Open sidebar"
+                aria-expanded={isSidebarOpen}
+                className="min-w-11 min-h-11 rounded-lg flex items-center justify-center
                            text-muted hover:text-foreground hover:bg-white/[0.06]
                            transition-colors duration-150"
               >
@@ -213,8 +234,8 @@ export default function ChatPage() {
               </button>
 
               <div className="w-px h-4 bg-white/[0.08] mx-1" />
-              <StarburstIcon size={14} />
-              <span className="text-xs font-medium text-foreground tracking-tight ml-1 truncate">
+              <BrandMark size={20} />
+              <span className="hidden min-[380px]:inline text-xs font-medium text-foreground tracking-tight ml-1 truncate">
                 Gnosis
               </span>
             </div>
@@ -223,15 +244,16 @@ export default function ChatPage() {
               <div className="scale-[0.92] origin-right">
                 <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
               </div>
-              <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="text-xs text-muted" title="Project memory">Memory</button>
+              <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-muted hover:bg-white/[0.06] hover:text-foreground" title="Project memory" aria-label="Project memory" aria-expanded={isMemoryOpen}><BookOpen size={16} /></button>
               <button
-                onClick={handleReset}
-                title="Reset conversation"
-                className="w-8 h-8 rounded-lg flex items-center justify-center
-                           text-hint hover:text-muted hover:bg-white/[0.05]
+                onClick={handleClear}
+                title="Clear chat and start a new conversation"
+                aria-label="Clear chat and start a new conversation"
+                className="min-w-11 min-h-11 rounded-lg flex items-center justify-center
+                           text-muted hover:text-foreground hover:bg-white/[0.06]
                            transition-colors duration-150"
               >
-                <RefreshCw size={12} />
+                <RotateCcw size={15} />
               </button>
             </div>
           </header>
@@ -247,9 +269,11 @@ export default function ChatPage() {
             <motion.button
               onClick={() => setIsSidebarOpen((v) => !v)}
               title={isSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
-              whileTap={{ scale: 0.84 }}
+              aria-label={isSidebarOpen ? 'Close sidebar' : 'Open sidebar'}
+              aria-expanded={isSidebarOpen}
+              whileTap={{ scale: 0.96 }}
               transition={{ duration: 0.1 }}
-              className="relative w-8 h-8 rounded-lg flex items-center justify-center
+              className="relative min-w-11 min-h-11 rounded-lg flex items-center justify-center
                          text-muted hover:text-foreground hover:bg-white/[0.06]
                          transition-colors duration-150"
             >
@@ -282,7 +306,7 @@ export default function ChatPage() {
 
             <div className="w-px h-4 bg-white/[0.08] mx-1.5" />
 
-            <StarburstIcon size={18} />
+            <BrandMark size={24} />
             <span className="text-sm font-medium text-foreground tracking-tight ml-1.5">
               Gnosis
             </span>
@@ -290,13 +314,14 @@ export default function ChatPage() {
 
           <div className="flex items-center gap-2">
             <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
-            <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="text-xs text-muted" title="Project memory">Memory</button>
+            <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="flex min-h-11 items-center gap-2 rounded-lg px-2 text-xs text-muted hover:bg-white/[0.06] hover:text-foreground" title="Project memory" aria-expanded={isMemoryOpen}><BookOpen size={15} />Memory</button>
             <button
-              onClick={handleReset}
-              title="Reset conversation"
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-hint hover:text-muted hover:bg-white/[0.05] transition-colors duration-150"
+              onClick={handleClear}
+              title="Clear chat and start a new conversation"
+              aria-label="Clear chat and start a new conversation"
+              className="min-w-11 min-h-11 rounded-lg flex items-center justify-center text-muted hover:text-foreground hover:bg-white/[0.06] transition-colors duration-150"
             >
-              <RefreshCw size={13} />
+              <RotateCcw size={15} />
             </button>
           </div>
         </header>
@@ -311,42 +336,22 @@ export default function ChatPage() {
               initial={{ opacity: 0, y: 14 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.08, ...SPRING }}
-              className={`flex flex-col items-center justify-center min-h-full text-center gap-7 ${showCenteredComposer ? 'pb-[30vh] md:pb-52 -translate-y-2 md:-translate-y-6' : 'pb-10'}` }
+              className="flex flex-col items-center justify-end min-h-full text-center gap-3 pb-3"
             >
-              {/* Starburst accent mark */}
-              <StarburstIcon size={44} />
+              <BrandMark size={isMobile ? 30 : 38} />
 
               {/* Serif greeting */}
-              <div className="space-y-2.5">
-                <h1 className="font-serif text-[clamp(3.2rem,13vw,4.5rem)] md:text-[2.75rem] leading-[1.02] font-normal text-foreground">
+              <div className="space-y-2">
+                <h1 className="font-serif text-[clamp(2rem,9vw,2.4rem)] md:text-[2.75rem] leading-[1.08] font-normal text-foreground">
                   {greeting}
                 </h1>
-                <p className="text-[clamp(1rem,4.8vw,1.2rem)] md:text-sm text-hint max-w-[22rem] leading-relaxed mx-auto">
-                  Your autonomous coding agent - ready to&nbsp;build, debug,
-                  and&nbsp;explore.
-                </p>
               </div>
 
-              {/* Quick-action pill buttons */}
-              <div className="flex flex-wrap gap-2 justify-center max-w-sm">
-                {QUICK_ACTIONS.map((a) => (
-                  <button
-                    key={a.label}
-                    onClick={() => setInput(a.prompt)}
-                    className="px-4 py-1.5 rounded-full text-sm text-muted
-                               border border-white/10
-                               hover:text-foreground hover:border-white/[0.18] hover:bg-white/[0.04]
-                               transition-all duration-150"
-                  >
-                    {a.label}
-                  </button>
-                ))}
-              </div>
             </motion.div>
           )}
 
           {/* ── Message rows ── */}
-          <div className="flex flex-col gap-4">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
             <AnimatePresence initial={false}>
               {messages.map((msg) => (
                 <div key={msg.id}>
@@ -368,18 +373,16 @@ export default function ChatPage() {
         </div>
 
         {/* ── Input bar ─────────────────────────────────────────────────────── */}
-        <div
-          className={
-            showCenteredComposer
-              ? 'absolute inset-x-0 bottom-0 top-[52px] md:top-0 z-20 px-4 flex items-end justify-center md:pb-48 pointer-events-none'
-              : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'
-          }
-          style={
-            showCenteredComposer && isMobile
-              ? { top: `calc(56px + ${mobileTopInset})`, paddingBottom: `calc(22px + ${mobileBottomInset})` }
-              : undefined
-          }
-        >
+        <div className={showCenteredComposer
+          ? 'flex-shrink-0 px-4 pt-2 pb-[max(18px,env(safe-area-inset-bottom))] md:pb-[clamp(28px,10vh,88px)] z-20 bg-base'
+          : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'}>
+
+          {wsStatus === 'disconnected' && (
+            <div role="alert" className="pointer-events-auto w-full max-w-3xl mx-auto mb-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/20 bg-red-500/[0.07] px-3 py-2 text-sm text-red-300">
+              <span>Connection lost. Your text remains on this page.</span>
+              <button onClick={retryConnection} className="shrink-0 min-h-11 rounded-md border border-red-500/30 px-3 font-medium hover:bg-red-500/10">Retry</button>
+            </div>
+          )}
 
           {/* Needs-input banner */}
           <AnimatePresence>
@@ -402,12 +405,13 @@ export default function ChatPage() {
           </AnimatePresence>
 
           {/* Floating composer panel */}
-          <div className={`max-w-3xl mx-auto ${showCenteredComposer ? 'w-full pointer-events-auto' : ''}`}>
+          <div className="max-w-3xl mx-auto w-full">
             <div
               className={`bg-elevated border border-white/[0.10] ${showCenteredComposer && isMobile ? 'rounded-[30px]' : 'rounded-2xl'}`}
               style={{ boxShadow: 'var(--shadow-primary-lg)' }}
             >
               <textarea
+                aria-label="Message to agent"
                 ref={textareaRef}
                 value={input}
                 onChange={(e) => {
@@ -424,10 +428,10 @@ export default function ChatPage() {
                 }}
                 placeholder={
                   agentStatus === 'needs_input' ? 'Type your reply to the agent...'
-                    : wsStatus !== 'connected'  ? 'Connecting to agent server...'
+                    : wsStatus === 'connecting' ? 'Connecting to agent server...'
+                    : wsStatus === 'disconnected' ? 'Type a message to send when connected...'
                     : 'How can I help you today?'
                 }
-                disabled={wsStatus !== 'connected'}
                 rows={1}
                 className="w-full bg-transparent text-sm text-foreground
                            placeholder:text-hint
@@ -435,9 +439,9 @@ export default function ChatPage() {
                            disabled:opacity-40
                            px-5 pt-4 pb-3 md:pb-2 pr-6"
                 style={{
-                  height: showCenteredComposer && isMobile ? '152px' : '52px',
-                  minHeight: showCenteredComposer && isMobile ? '152px' : '52px',
-                  maxHeight: showCenteredComposer && isMobile ? '180px' : '120px',
+                  height: showCenteredComposer && isMobile ? '96px' : '52px',
+                  minHeight: showCenteredComposer && isMobile ? '96px' : '52px',
+                  maxHeight: showCenteredComposer && isMobile ? '120px' : '120px',
                 }}
               />
 
@@ -452,10 +456,11 @@ export default function ChatPage() {
                       animate={{ scale: 1, opacity: 1 }}
                       exit={{ scale: 0.7, opacity: 0 }}
                       transition={{ duration: 0.12 }}
-                      whileHover={{ scale: 1.08 }}
-                      whileTap={{ scale: 0.92 }}
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.97 }}
                       title="Stop"
-                      className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors duration-200 bg-white/[0.08] border border-white/[0.14] hover:bg-red-500/20 hover:border-red-500/30"
+                      aria-label="Stop agent response"
+                      className="min-w-11 min-h-11 rounded-full flex items-center justify-center cursor-pointer transition-colors duration-200 bg-white/[0.08] border border-white/[0.14] hover:bg-red-500/20 hover:border-red-500/30"
                     >
                       <Square size={11} className="text-muted fill-current" />
                     </motion.button>
@@ -464,13 +469,14 @@ export default function ChatPage() {
                       key="send"
                       onClick={handleSend}
                       disabled={!canSend}
+                      aria-label="Send message"
                       initial={{ scale: 0.7, opacity: 0 }}
                       animate={{ scale: 1, opacity: 1 }}
                       exit={{ scale: 0.7, opacity: 0 }}
                       transition={{ duration: 0.12 }}
-                      whileHover={canSend ? { scale: 1.08 } : {}}
-                      whileTap={canSend ? { scale: 0.92 } : {}}
-                      className={`w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200 ${
+                      whileHover={canSend ? { scale: 1.03 } : {}}
+                      whileTap={canSend ? { scale: 0.97 } : {}}
+                      className={`min-w-11 min-h-11 rounded-full flex items-center justify-center transition-all duration-200 ${
                         canSend
                           ? 'bg-primary cursor-pointer'
                           : 'bg-white/[0.06] cursor-not-allowed'
@@ -488,6 +494,29 @@ export default function ChatPage() {
               </div>
             </div>
 
+            {showCenteredComposer && !input.trim() && (
+              <div className="mt-3 flex flex-col items-center gap-2">
+                <div className="grid w-full max-w-[370px] grid-cols-2 gap-2 md:flex md:max-w-none md:justify-center">
+                  {QUICK_ACTIONS.map((action) => (
+                    <button key={action.label} onClick={() => handleQuickAction(action.prompt)}
+                      className="min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted transition-colors hover:border-white/20 hover:text-foreground">
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
+                <button onClick={() => setShowMoreActions((value) => !value)}
+                  aria-expanded={showMoreActions}
+                  className="min-h-11 px-3 text-xs text-muted hover:text-foreground">
+                  {showMoreActions ? 'Fewer suggestions' : 'More suggestions'}
+                </button>
+                {showMoreActions && MORE_ACTIONS.map((action) => (
+                  <button key={action.label} onClick={() => handleQuickAction(action.prompt)}
+                    className="min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted hover:text-foreground">
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
         </div>

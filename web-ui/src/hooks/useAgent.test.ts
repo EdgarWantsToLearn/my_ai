@@ -31,6 +31,11 @@ class MockWebSocket {
     this.onclose?.(new CloseEvent('close'))
   }
 
+  disconnect(code = 1008) {
+    this.readyState = MockWebSocket.CLOSED
+    this.onclose?.(new CloseEvent('close', { code }))
+  }
+
   open() {
     this.readyState = MockWebSocket.OPEN
     this.onopen?.(new Event('open'))
@@ -84,6 +89,31 @@ describe('useAgent', () => {
     expect(result.current.agentStatus).toBe('idle')
   })
 
+  it('completes a simulated chat from prompt through response and new chat', () => {
+    const { result } = renderHook(() => useAgent())
+    const ws = MockWebSocket.instances[0]
+
+    act(() => ws.open())
+    act(() => result.current.setInput('Explain this project'))
+    act(() => result.current.handleSend())
+
+    expect(JSON.parse(ws.sent[0])).toMatchObject({ message: 'Explain this project' })
+    expect(result.current.input).toBe('')
+    expect(result.current.messages.find(message => message.kind === 'user')).toMatchObject({ text: 'Explain this project' })
+
+    act(() => ws.emitMessage({ type: 'text', content: 'This is a coding agent.' }))
+    expect(result.current.agentStatus).toBe('streaming')
+    expect(result.current.messages.find(message => message.kind === 'ai')).toMatchObject({ text: 'This is a coding agent.', streaming: true })
+
+    act(() => ws.emitMessage({ type: 'done', response: '' }))
+    expect(result.current.agentStatus).toBe('idle')
+    expect(result.current.messages.find(message => message.kind === 'ai')).toMatchObject({ text: 'This is a coding agent.', streaming: false })
+
+    act(() => result.current.handleReset())
+    expect(result.current.messages).toHaveLength(0)
+    expect(ws.sent.map(frame => JSON.parse(frame))).toContainEqual({ command: 'reset' })
+  })
+
   it('lists, edits, and forgets a project memory', () => {
     const { result } = renderHook(() => useAgent())
     const ws = MockWebSocket.instances[0]
@@ -98,9 +128,9 @@ describe('useAgent', () => {
       result.current.forgetMemory('m1')
       ws.emitMessage({ type: 'memory_forgotten', removed: true })
     })
-    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'edit_memory', id: 'm1', content: 'port is 8128' })
-    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'forget_memory', id: 'm1' })
-    expect(ws.sent.map(JSON.parse)).toContainEqual({ command: 'memories' })
+    expect(ws.sent.map(text => JSON.parse(text))).toContainEqual({ command: 'edit_memory', id: 'm1', content: 'port is 8128' })
+    expect(ws.sent.map(text => JSON.parse(text))).toContainEqual({ command: 'forget_memory', id: 'm1' })
+    expect(ws.sent.map(text => JSON.parse(text))).toContainEqual({ command: 'memories' })
   })
 
   it('sends reset command', () => {
@@ -113,5 +143,43 @@ describe('useAgent', () => {
     })
 
     expect(ws.sent.some((p) => p.includes('"command":"reset"'))).toBe(true)
+  })
+
+  it('keeps the draft, stops thinking, and retries after a disconnect', () => {
+    const { result } = renderHook(() => useAgent())
+    const ws = MockWebSocket.instances[0]
+    act(() => ws.open())
+    act(() => result.current.setInput('unsent draft'))
+    act(() => result.current.handleSend())
+    act(() => result.current.setInput('another draft'))
+    act(() => ws.disconnect())
+
+    expect(result.current.wsStatus).toBe('disconnected')
+    expect(result.current.agentStatus).toBe('idle')
+    expect(result.current.input).toBe('another draft')
+    expect(result.current.canSend).toBe(false)
+    expect(result.current.memoryError).toContain('unavailable')
+
+    act(() => result.current.retryConnection())
+    expect(MockWebSocket.instances).toHaveLength(2)
+    act(() => MockWebSocket.instances[1].open())
+    expect(result.current.wsStatus).toBe('connected')
+    expect(result.current.input).toBe('another draft')
+  })
+
+  it('marks a partial response as stopped when the connection drops', () => {
+    const { result } = renderHook(() => useAgent())
+    const ws = MockWebSocket.instances[0]
+    act(() => {
+      ws.open()
+      ws.emitMessage({ type: 'text', content: 'Partial answer' })
+    })
+    expect(result.current.agentStatus).toBe('streaming')
+    act(() => ws.disconnect())
+    expect(result.current.agentStatus).toBe('idle')
+    expect(result.current.messages.find(message => message.kind === 'ai')).toMatchObject({
+      text: 'Partial answer',
+      streaming: false,
+    })
   })
 })

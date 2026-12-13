@@ -16,7 +16,7 @@ export function ToolCard({ msg }: { msg: ToolMsg }) {
       initial={{ opacity: 0, x: -8 }}
       animate={{ opacity: 1, x: 0 }}
       transition={SPRING}
-      className="flex items-center gap-2 ml-11 py-1 px-2.5 rounded-lg text-xs max-w-[92%] md:max-w-[68%] text-hint border border-white/[0.06] bg-white/[0.03] min-w-0"
+      className="flex items-center gap-2 ml-11 py-2 px-3 rounded-lg text-xs max-w-[calc(100%-2.75rem)] text-muted border border-white/[0.10] bg-white/[0.04] min-w-0"
     >
       {/* Icon */}
       <div className="flex-shrink-0">
@@ -28,10 +28,10 @@ export function ToolCard({ msg }: { msg: ToolMsg }) {
 
       {/* Label + preview */}
       <span className="text-muted flex-shrink-0">{label}</span>
-      {preview && <span className="truncate text-hint">{preview}</span>}
+      {preview && <span className="truncate text-muted" title={msg.detail}>{preview}</span>}
 
       {/* Status dot */}
-      <span className={`ml-auto flex-shrink-0 w-1.5 h-1.5 rounded-full ${msg.success ? 'bg-white/20' : 'bg-red-500/50'}`} />
+      <span className={`ml-auto flex-shrink-0 text-[11px] ${msg.success ? 'text-emerald-300' : 'text-red-400'}`}>{msg.success ? 'Done' : 'Failed'}</span>
     </motion.div>
   )
 }

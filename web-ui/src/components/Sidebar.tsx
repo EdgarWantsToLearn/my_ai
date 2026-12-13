@@ -8,7 +8,7 @@ import type { ConversationRecord } from '@/src/types'
 const EASE: [number, number, number, number] = [0.4, 0, 0.2, 1]
 const DESKTOP_SIDEBAR_WIDTH = 260
 const MOBILE_SIDEBAR_WIDTH = '82vw'
-const DURATION = 0.24
+const DURATION = 0.18
 
 const mobileVariants = {
   open: { x: 0 },
@@ -56,15 +56,15 @@ function SidebarContent({
           onClick={onNew}
           className="
             w-full flex items-center justify-center gap-2
-            px-4 py-2 rounded-lg
-            text-sm font-medium text-muted
+            px-4 min-h-11 rounded-lg
+            text-sm font-medium text-foreground
             border border-[rgba(255,255,255,0.08)]
             bg-white/[0.03]
             hover:text-foreground hover:bg-white/[0.07] hover:border-[rgba(255,255,255,0.13)]
             transition-all duration-150
           "
         >
-          <SquarePen size={13} strokeWidth={1.8} />
+          <SquarePen size={16} strokeWidth={1.8} />
           New Chat
         </button>
       </div>
@@ -72,15 +72,14 @@ function SidebarContent({
       <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }} className="mx-3 mb-2" />
 
       <p
-        className="px-4 pb-1.5 text-[10px] font-medium uppercase tracking-widest"
-        style={{ color: 'rgba(255,255,255,0.22)' }}
+        className="px-4 pb-1.5 text-xs font-medium uppercase tracking-wider text-muted"
       >
         Recents
       </p>
 
       <div className="flex-1 overflow-y-auto pb-4">
         {displayList.length === 0 && (
-          <p className="px-4 py-2 text-xs text-hint">No chats yet</p>
+          <p className="px-4 py-2 text-sm text-muted">No chats yet</p>
         )}
 
         {displayList.map((conv) => {
@@ -88,13 +87,11 @@ function SidebarContent({
           return (
             <div
               key={conv.id}
-              onClick={() => onSelect(conv)}
               className={`
-                group relative flex items-start gap-2
-                px-3 py-2.5 mx-2 rounded-lg
-                cursor-pointer select-none
+                group relative flex items-center gap-1
+                px-2 mx-2 rounded-lg
                 transition-colors duration-150
-                ${isActive ? 'bg-white/[0.07]' : 'hover:bg-white/[0.05]'}
+                ${isActive ? 'bg-primary/[0.12] border border-primary/20' : 'border border-transparent hover:bg-white/[0.05]'}
               `}
             >
               {isActive && (
@@ -104,19 +101,25 @@ function SidebarContent({
                 />
               )}
 
-              <div className="flex-1 min-w-0 pl-1">
+              <button
+                type="button"
+                onClick={() => onSelect(conv)}
+                aria-current={isActive ? 'page' : undefined}
+                aria-label={`Open conversation: ${conv.title}`}
+                className="flex-1 min-w-0 pl-1 py-2.5 text-left rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+              >
                 <p
                   className={`
-                  text-xs truncate leading-snug transition-colors duration-150
+                  text-sm truncate leading-snug transition-colors duration-150
                   ${isActive ? 'text-foreground' : 'text-muted group-hover:text-foreground'}
                 `}
                 >
                   {conv.title}
                 </p>
-                <p className="text-[10px] mt-0.5" style={{ color: 'rgba(255,255,255,0.25)' }}>
+                <p className="text-xs mt-1 text-hint">
                   {relativeTime(conv.ts)}
                 </p>
-              </div>
+              </button>
 
               <button
                 onClick={(e) => {
@@ -124,13 +127,14 @@ function SidebarContent({
                   onDelete(conv.id)
                 }}
                 title="Delete"
-                className="flex-shrink-0 mt-0.5 w-7 h-7 rounded-md
+                aria-label={`Delete conversation: ${conv.title}`}
+                className="flex-shrink-0 min-w-11 min-h-11 rounded-md
                            flex items-center justify-center
                            opacity-70 hover:opacity-100
                            transition-all duration-150
-                           text-hint hover:text-foreground hover:bg-white/[0.06]"
+                           text-muted hover:text-foreground hover:bg-white/[0.06]"
               >
-                <Trash2 size={13} />
+                <Trash2 size={15} />
               </button>
             </div>
           )
@@ -166,6 +170,9 @@ export function Sidebar({
         variants={mobileVariants}
         animate={isOpen ? 'open' : 'closed'}
         transition={{ ease: EASE, duration: DURATION }}
+        aria-label="Conversations"
+        aria-hidden={!isOpen}
+        inert={!isOpen}
         className="fixed inset-y-0 left-0 z-50 max-w-[320px] min-w-[250px] bg-sidebar"
         style={{
           width: MOBILE_SIDEBAR_WIDTH,
@@ -182,6 +189,9 @@ export function Sidebar({
       initial={false}
       animate={{ width: isOpen ? DESKTOP_SIDEBAR_WIDTH : 0 }}
       transition={{ ease: EASE, duration: DURATION }}
+      aria-label="Conversations"
+      aria-hidden={!isOpen}
+      inert={!isOpen}
       className="relative z-20 h-full flex-shrink-0 overflow-hidden bg-sidebar"
       style={{ borderRight: '1px solid rgba(255,255,255,0.08)' }}
     >

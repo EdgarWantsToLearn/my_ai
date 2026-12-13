@@ -17,6 +17,7 @@ function persist(convs: ConversationRecord[]) {
 }
 
 export function useConversations() {
+  const [deletedConversation, setDeletedConversation] = useState<ConversationRecord | null>(null)
   const [conversations, setConversations] = useState<ConversationRecord[]>(() => {
     if (typeof window === 'undefined') return []
     return load()
@@ -43,12 +44,23 @@ export function useConversations() {
   }, [])
 
   const deleteConversation = useCallback((id: string) => {
+    setDeletedConversation(conversations.find((c) => c.id === id) ?? null)
     setConversations((prev) => {
       const next = prev.filter((c) => c.id !== id)
       persist(next)
       return next
     })
-  }, [])
+  }, [conversations])
 
-  return { conversations, saveConversation, deleteConversation }
+  const undoDelete = useCallback(() => {
+    if (!deletedConversation) return
+    setConversations((prev) => {
+      const next = [deletedConversation, ...prev.filter((c) => c.id !== deletedConversation.id)]
+      persist(next)
+      return next
+    })
+    setDeletedConversation(null)
+  }, [deletedConversation])
+
+  return { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete }
 }

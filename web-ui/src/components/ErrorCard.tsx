@@ -10,7 +10,7 @@ export function ErrorCard({ msg }: { msg: ErrorMsg }) {
       initial={{ opacity: 0, x: -16 }}
       animate={{ opacity: 1, x: 0 }}
       transition={SPRING}
-      className="ml-11 rounded-xl px-4 py-3 text-sm bg-red-500/8 border border-red-500/20 max-w-[92%] md:max-w-[76%]"
+      className="ml-11 rounded-xl px-4 py-3 text-sm bg-red-500/8 border border-red-500/20 max-w-[calc(100%-2.75rem)]"
       
     >
       <div className="flex items-center gap-2 mb-1.5">
@@ -19,7 +19,7 @@ export function ErrorCard({ msg }: { msg: ErrorMsg }) {
           {isBreaker ? 'Circuit breaker tripped' : 'Error'}
         </span>
       </div>
-      <p className="text-xs text-slate-400 leading-relaxed break-words [overflow-wrap:anywhere]">{msg.text}</p>
+      <p className="text-sm text-foreground leading-relaxed break-words [overflow-wrap:anywhere]">{msg.text}</p>
       {isBreaker && (
         <p className="text-xs text-slate-600 mt-1.5">History cleared — you can start a new task.</p>
       )}
