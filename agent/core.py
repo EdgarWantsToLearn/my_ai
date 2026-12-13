@@ -48,6 +48,18 @@ _MAX_TOOL_CALLS = MAX_TOOL_CALLS_FAST if _FAST_PROFILE else MAX_TOOL_CALLS
 _MAX_AUTONOMOUS_STEPS = MAX_AUTONOMOUS_STEPS_FAST if _FAST_PROFILE else MAX_AUTONOMOUS_STEPS
 _SYSTEM_PROMPT_BASE = SYSTEM_PROMPT_FAST if _FAST_PROFILE else SYSTEM_PROMPT
 _SUMMARY_CAP_PER_TURN = max(0, SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN)
+_READ_ONLY_TOOL_TIMEOUT_SECONDS = 15.0
+_CODE_ANSWER_RE = re.compile(r"\b(?:fonction|function|script|snippet|exemple|example|programme|program|code|python)\b", re.I)
+_EXTERNAL_CONTEXT_RE = re.compile(
+    r"(?:[/\\]|\b[\w.-]+\.(?:py|txt|md|json|yaml|yml|toml|js|ts|tsx|html|css)\b|"
+    r"\b(?:fichier|file|projet|project|repo|repository|dossier|folder|répertoire|directory|"
+    r"chemin|path|enregistre|save|sauvegarde|modifie|modify|edit|read|lis|inspect|cherche|search)\b)", re.I,
+)
+
+
+def _is_self_contained_code_request(message: str) -> bool:
+    """A code answer in chat needs no project inspection or file mutation tools."""
+    return bool(_CODE_ANSWER_RE.search(message) and not _EXTERNAL_CONTEXT_RE.search(message))
 
 
 @dataclass
@@ -150,6 +162,7 @@ class CodingAgent:
         self._background_tasks: set[asyncio.Task] = set()
         self._pending_approval: tuple[str, str, str] | None = None
         self._retrieved_turn_index: int | None = None
+        self._text_streamed_direct = False
 
     async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
@@ -203,18 +216,26 @@ class CodingAgent:
             )
 
         self._retrieved_turn_index = len(self.history)
+        direct_answer = _is_self_contained_code_request(user_message)
+        schemas = [] if direct_answer else available_tool_schemas()
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
-        # Request streaming transport, but publish only the final answer.
-        _buf_cb = (lambda chunk: None) if self._on_text_chunk else None
+        # A self-contained code answer has no tool side effects, so publish its text as generated.
+        def publish_direct(chunk: str) -> None:
+            self._text_streamed_direct = True
+            self._on_text_chunk(chunk)
+        _buf_cb = (publish_direct if direct_answer else (lambda chunk: None)) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
             on_text_chunk=_buf_cb,
             model=MODEL_SMART,
-            system=self._build_system_prompt(),
+            system=self._build_system_prompt() + (
+                "\nFor this self-contained code request, answer directly in chat without discussing file access."
+                if direct_answer else ""
+            ),
             messages=self.history,
-            tools=available_tool_schemas(),
+            tools=schemas,
         )
         response = _normalize_response(response)
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
@@ -260,6 +281,7 @@ class CodingAgent:
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
         self._last_timings_ms = {}
+        self._text_streamed_direct = False
         self._plan = ""
 
     def _fire_and_forget(self, coro: Awaitable[None]) -> None:
@@ -332,11 +354,12 @@ class CodingAgent:
 
     async def _agentic_loop(self, first_response: ModelResponse, on_tool_result) -> TaskOutcome:
         response = first_response
+        failed_calls: set[str] = set()
 
         for iteration in range(1, _MAX_TOOL_CALLS + 1):
             if response.stop_reason != "tool_use":
                 text = _strip_tool_narration(_strip_xml_blocks(_extract_text(response)))
-                if self._on_text_chunk and text:
+                if self._on_text_chunk and text and not self._text_streamed_direct:
                     self._on_text_chunk(text)
                 return TaskOutcome(response=text, reason="done", was_streamed=bool(self._on_text_chunk))
 
@@ -351,6 +374,12 @@ class CodingAgent:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
 
             block = tool_use_blocks[0]
+            call_key = json.dumps([block.name, block.input], sort_keys=True, ensure_ascii=False, default=str)
+            if call_key in failed_calls:
+                return TaskOutcome(
+                    response=f"I could not complete the task. The same {block.name} call failed twice with unchanged arguments.",
+                    reason="limit_reached", was_streamed=False,
+                )
             if (block.name in {"write_file", "run_code"} and not AUTO_RUN_DANGEROUS_TOOLS
                     and security.interactive_confirmation is False):
                 prepared = security.prepare_approval(block.name, self.session_id, **dict(block.input))
@@ -373,7 +402,14 @@ class CodingAgent:
                         self._plan = content
                         result = {"success": True, "stored": len(content)}
                 else:
-                    result = await asyncio.to_thread(security.call, block.name, **dict(block.input))
+                    call = asyncio.to_thread(security.call, block.name, **dict(block.input))
+                    if block.name in {"read_file", "list_files", "scan_project_structure", "lint_code", "search_web"}:
+                        try:
+                            result = await asyncio.wait_for(call, timeout=_READ_ONLY_TOOL_TIMEOUT_SECONDS)
+                        except asyncio.TimeoutError:
+                            result = {"success": False, "error": f"{block.name} exceeded the 15 second tool limit."}
+                    else:
+                        result = await call
                     if block.name == "finish_task" and result.get("done"):
                         self._plan = ""
                 if on_tool_result is not None:
@@ -386,6 +422,8 @@ class CodingAgent:
 
             pairs = [await _run_tool(block) for block in tool_use_blocks]
             results_by_id: dict[str, dict] = dict(pairs)
+            if not results_by_id[block.id].get("success", True):
+                failed_calls.add(call_key)
 
             tool_results: list[dict] = []
             finish_summary: str | None = None
@@ -449,6 +487,7 @@ class CodingAgent:
         intent = parse_memory_intent(user_message)
         buffered_text: list[str] = []
         self._on_text_chunk = buffered_text.append if intent and on_text_chunk else on_text_chunk
+        self._text_streamed_direct = False
 
         if _is_simple_greeting(user_message):
             reply = "hello"

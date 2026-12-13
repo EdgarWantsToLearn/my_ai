@@ -5,6 +5,35 @@ from pathlib import Path
 import agent.tools as tools
 
 
+def test_scanned_paths_can_be_read_from_any_cwd(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "PROJECT_ROOT", str(tmp_path))
+    (tmp_path / "sample.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.chdir(tmp_path.parent)
+    assert tools.scan_project_structure()["tree"].startswith("./")
+    assert tools.read_file("sample.txt") == {"success": True, "content": "hello"}
+
+
+def test_write_reports_success_only_after_readback(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "PROJECT_ROOT", str(tmp_path))
+    result = tools.write_file("verified.txt", "exact bytes\n")
+    assert result["success"] and result["verified"]
+    assert (tmp_path / "verified.txt").read_bytes() == b"exact bytes\n"
+
+
+def test_write_rejects_silent_corruption(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "PROJECT_ROOT", str(tmp_path))
+    replace = tools.os.replace
+    target = tmp_path / "corrupt.txt"
+    def corrupt_after_replace(source, destination):
+        replace(source, destination)
+        if str(destination) == str(target):
+            target.write_bytes(b"corrupt")
+    monkeypatch.setattr(tools.os, "replace", corrupt_after_replace)
+    result = tools.write_file("corrupt.txt", "expected")
+    assert not result["success"]
+    assert "verification failed" in result["error"].lower()
+
+
 def test_internal_data_and_secrets_are_inaccessible(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "PROJECT_ROOT", str(tmp_path))
     (tmp_path / ".env").write_text("SECRET=hidden", encoding="utf-8")

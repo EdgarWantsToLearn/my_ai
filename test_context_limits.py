@@ -16,6 +16,69 @@ def test_offline_counter_has_fallback(monkeypatch):
     assert _count_tokens_tiktoken("hello world") > 0
 
 
+def test_code_answer_without_project_context_needs_no_tools():
+    import agent.core as core
+
+    assert core._is_self_contained_code_request("fait moi une fonction python pour calculer pi")
+    assert core._is_self_contained_code_request("Write a Python function that computes pi")
+    assert not core._is_self_contained_code_request("Crée une fonction dans utils.py")
+    assert not core._is_self_contained_code_request("Analyse le code Python du projet")
+    assert not core._is_self_contained_code_request("Lis requirements.txt puis écris une fonction")
+
+
+def test_direct_code_answer_streams_once_without_tools():
+    import agent.core as core
+
+    async def check():
+        memory = MagicMock()
+        memory.revision = 0
+        memory.search_corrections.return_value = []
+        memory.search_knowledge.return_value = []
+        memory.search_conversations.return_value = []
+        chunks, offered = [], []
+        async def respond(*args, **kwargs):
+            offered.extend(kwargs["tools"])
+            kwargs["on_text_chunk"]("def calculate_pi(): pass")
+            return core.ModelResponse(
+                content=[core.TextBlock(type="text", text="def calculate_pi(): pass")],
+                stop_reason="end_turn",
+            )
+        with patch.object(core, "_shared_memory", memory), \
+             patch.object(core, "_call_with_retry", new_callable=AsyncMock) as call:
+            call.side_effect = respond
+            agent = core.CodingAgent()
+            agent.history = [{"role": "user", "content": "An earlier topic"},
+                             {"role": "assistant", "content": "Earlier answer"}]
+            outcome = await agent.run_task(
+                "fait moi une fonction python pour calculer pi", on_text_chunk=chunks.append,
+            )
+        assert offered == []
+        assert chunks == ["def calculate_pi(): pass"]
+        assert outcome.reason == "done" and outcome.was_streamed
+
+    asyncio.run(check())
+
+
+def test_file_request_keeps_file_tools():
+    import agent.core as core
+
+    async def check():
+        memory = MagicMock()
+        memory.revision = 0
+        memory.search_corrections.return_value = []
+        memory.search_knowledge.return_value = []
+        memory.search_conversations.return_value = []
+        with patch.object(core, "_shared_memory", memory), \
+             patch.object(core, "_call_with_retry", new_callable=AsyncMock) as call:
+            call.return_value = core.ModelResponse(
+                content=[core.TextBlock(type="text", text="Done")], stop_reason="end_turn",
+            )
+            await core.CodingAgent().run_task("Read requirements.txt and explain it")
+        assert "read_file" in {schema["name"] for schema in call.call_args.kwargs["tools"]}
+
+    asyncio.run(check())
+
+
 def test_oversized_correction_is_bounded():
     correction = "correction " * 2000
     kept = asyncio.run(_prune_context([correction], [], [], max_tokens=550))

@@ -48,6 +48,7 @@ import re
 import requests
 import subprocess
 import os
+import hashlib
 import sys
 import tempfile
 import threading
@@ -122,6 +123,9 @@ def _safe_path(raw_path: str) -> str | None:
     before comparison so C:\\Users and c:\\users are treated identically.
     The returned path keeps its original case for display and file operations.
     """
+    raw_path = os.fspath(raw_path)
+    if not os.path.isabs(raw_path):
+        raw_path = os.path.join(PROJECT_ROOT, raw_path)
     resolved = os.path.realpath(os.path.abspath(raw_path))
     norm_resolved = os.path.normcase(resolved)
     norm_root     = os.path.normcase(PROJECT_ROOT)
@@ -452,11 +456,19 @@ def write_file(path: str, content: str) -> dict:
             else:
                 os.replace(temp_paths[-1], safe)
             temp_paths.pop()
+            expected_digest = hashlib.sha256(content.encode("utf-8")).digest()
+            actual_digest = hashlib.sha256()
+            with open(safe, "rb") as written:
+                while chunk := written.read(65536):
+                    actual_digest.update(chunk)
+            if actual_digest.digest() != expected_digest:
+                raise OSError("Written file verification failed.")
 
         result = {
             "success": True,
             "path": safe,
             "bytes_written": len(content.encode("utf-8")),
+            "verified": True,
         }
         if bak_path:
             result["backup"] = bak_path
@@ -508,10 +520,11 @@ def scan_project_structure() -> dict:
            .claude, *.pyc, *.pyo
 
     SAFE: read-only, takes no user-supplied path — always anchored to PROJECT_ROOT.
-    Use this before read_file() to locate the exact path of any file.
+    Paths below the root are relative to PROJECT_ROOT and can be passed directly
+    to read_file().
     """
     root_name = os.path.basename(PROJECT_ROOT)
-    lines = [root_name + "/"]
+    lines = ["./"]
     _build_tree(PROJECT_ROOT, "", lines)
     tree = "\n".join(lines)
     return {"success": True, "tree": _truncate_output(tree)}

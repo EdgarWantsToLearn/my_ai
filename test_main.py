@@ -331,6 +331,33 @@ class TestAgenticLoopToolCall(AgentTestBase):
         self.assertEqual(tool_result_turn[0]["tool_use_id"], "tu_1")
 
 
+class TestRepeatedFailedToolCall(AgentTestBase):
+    async def test_stops_before_reexecuting_same_failed_call(self):
+        self.mock_api.side_effect = [
+            _tool_response("failure_1", "read_file", {"path": "missing.txt"}),
+            _tool_response("failure_2", "read_file", {"path": "missing.txt"}),
+        ]
+        self.mock_security.call.return_value = {"success": False, "content": "File not found"}
+        outcome = await self.agent.run_task("Read missing.txt")
+        self.assertEqual(outcome.reason, "limit_reached")
+        self.assertIn("failed twice", outcome.response)
+        self.mock_security.call.assert_called_once()
+
+    async def test_slow_read_returns_bounded_tool_error(self):
+        import time
+        import agent.core as core
+        self.mock_api.side_effect = [
+            _tool_response("slow_1", "read_file", {"path": "slow.txt"}),
+            _text_response("The read timed out."),
+        ]
+        self.mock_security.call.side_effect = lambda *a, **k: time.sleep(0.1)
+        with patch.object(core, "_READ_ONLY_TOOL_TIMEOUT_SECONDS", 0.01):
+            outcome = await self.agent.run_task("Read slow.txt")
+        self.assertEqual(outcome.reason, "done")
+        self.assertIn("timed out", outcome.response)
+        self.assertIn("exceeded", str(self.agent.history))
+
+
 # ── Test 3: finish_task stops the loop ──────────────────────────────────────────
 
 class TestFinishTaskStopsLoop(AgentTestBase):

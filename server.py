@@ -428,7 +428,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 # Include well-known result fields when present; skip internal ones.
                 for key in (
                     "output", "content", "error", "files", "tree",
-                    "answer", "source", "stored", "bytes_written", "backup",
+                    "answer", "source", "stored", "bytes_written", "verified", "backup",
                 ):
                     if key in result:
                         msg[key] = result[key]
