@@ -279,4 +279,26 @@ html, body {
   .app-welcome { transform: none; }
   .app-welcome-subtitle { max-width: 26rem; }
 }
+@media (max-width: 360px) {
+  .app-mobile-status { width: 30px; overflow: hidden; flex: none; }
+  .app-mobile-status > div { width: max-content; }
+  .app-header .app-theme-toggle { min-width: 44px; }
+  .app-welcome-title { font-size: 1.75rem; }
+}
+@media (max-height: 450px) and (max-width: 1023px) {
+  .app-welcome-subtitle { display: none; }
+  .app-welcome-title { font-size: 1.45rem; }
+  .app-input-wrap { padding-top: 4px; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .app-input-stack { gap: 4px; }
+  .app-input-stack .app-action { min-width: 0; padding: 5px 8px; font-size: .75rem; }
+  .app-input-stack .grid { display: flex; max-width: none; gap: 4px; }
+  .app-input-stack .grid > * { flex: 1; }
+  .app-input-stack .mt-3 { display: flex; flex-direction: row; margin-top: 0; gap: 4px; }
+  .app-input-stack .mt-3 > .grid { flex: 1; width: auto; }
+  .app-input-stack .mt-3 > button { min-height: 44px; flex: 0 0 92px; padding: 0 4px; font-size: .68rem; }
+  .app-composer textarea { min-height: 44px !important; height: 44px !important; padding-top: 8px; padding-bottom: 4px; }
+  .app-composer > .flex { padding-bottom: 4px; }
+  .app-input-wrap [role="alert"] { margin-bottom: 4px; padding-top: 2px; padding-bottom: 2px; font-size: .75rem; }
+  .app-input-wrap [role="alert"] button { min-height: 36px; }
+}
 

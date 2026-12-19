@@ -245,7 +245,7 @@ export default function ChatPage() {
             </div>
 
             <div className="flex items-center gap-1">
-              <div className="scale-[0.92] origin-right">
+              <div className="app-mobile-status scale-[0.92] origin-right">
                 <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
               </div>
               <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-muted hover:bg-white/[0.06] hover:text-foreground" title="Project memory" aria-label="Project memory" aria-expanded={isMemoryOpen}><BookOpen size={16} /></button>
@@ -445,9 +445,9 @@ export default function ChatPage() {
                            disabled:opacity-40
                            px-5 pt-4 pb-3 md:pb-2 pr-6"
                 style={{
-                  height: showCenteredComposer && isMobile ? '96px' : '52px',
-                  minHeight: showCenteredComposer && isMobile ? '96px' : '52px',
-                  maxHeight: showCenteredComposer && isMobile ? '120px' : '120px',
+                  height: '52px',
+                  minHeight: '52px',
+                  maxHeight: '120px',
                 }}
               />
 
