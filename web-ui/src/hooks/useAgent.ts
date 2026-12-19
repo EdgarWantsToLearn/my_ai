@@ -122,7 +122,7 @@ export function useAgent() {
 
         if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
           setWsStatus('disconnected')
-          console.error('[ws] disconnected (max retries reached)', { retries: reconnectAttemptsRef.current, url: wsUrl })
+          console.warn('[ws] disconnected (max retries reached)', { retries: reconnectAttemptsRef.current, url: wsUrl })
           return
         }
 
