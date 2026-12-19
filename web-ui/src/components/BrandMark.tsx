@@ -1,9 +1,11 @@
 export function BrandMark({ size = 20 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="34" height="34" rx="10" fill="var(--accent)" fillOpacity=".12" />
-      <path d="M25.5 12.5a11 11 0 1 0 2.2 12.2V19H19" stroke="var(--accent)" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="27" cy="10" r="2" fill="var(--accent)" />
+    <svg width={size} height={size} viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <g stroke="#1267F7" strokeWidth="4.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M24 4C16 4 13 10 15 17C17 23 21 26 24 29C27 26 31 23 33 17C35 10 32 4 24 4Z" />
+        <path d="M24 4C16 4 13 10 15 17C17 23 21 26 24 29C27 26 31 23 33 17C35 10 32 4 24 4Z" transform="rotate(120 24 24)" />
+        <path d="M24 4C16 4 13 10 15 17C17 23 21 26 24 29C27 26 31 23 33 17C35 10 32 4 24 4Z" transform="rotate(240 24 24)" />
+      </g>
     </svg>
   )
 }

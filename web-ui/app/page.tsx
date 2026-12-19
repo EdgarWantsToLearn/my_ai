@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUp, BookOpen, RotateCcw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square } from 'lucide-react'
+import { ArrowUp, BookOpen, RotateCcw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square, Moon, Sun } from 'lucide-react'
 import { SPRING } from '@/src/lib/constants'
 import { useAgent } from '@/src/hooks/useAgent'
 import { useConversations } from '@/src/hooks/useConversations'
@@ -19,11 +19,6 @@ import { BrandMark } from '@/src/components/BrandMark'
 
 // ── Presentation helpers (no state, no side-effects) ──────────────────────────
 
-function timeGreeting() {
-  const h = new Date().getHours()
-  return h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'
-}
-
 const QUICK_ACTIONS = [
   { label: 'Code',  prompt: 'Write a Python function that ' },
   { label: 'Write', prompt: 'Write a technical document about ' },
@@ -36,13 +31,22 @@ const MORE_ACTIONS = [
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function ChatPage() {
-  const [greeting, setGreeting] = useState('')
   const [isMemoryOpen, setIsMemoryOpen] = useState(false)
   const [showMoreActions, setShowMoreActions] = useState(false)
+  const [theme, setTheme] = useState<'light' | 'dark'>('light')
   useEffect(() => {
-    const frame = requestAnimationFrame(() => setGreeting(timeGreeting()))
+    const saved = window.localStorage.getItem('gnosis-theme')
+    const next = saved === 'dark' ? 'dark' : 'light'
+    document.documentElement.dataset.theme = next
+    const frame = requestAnimationFrame(() => setTheme(next))
     return () => cancelAnimationFrame(frame)
   }, [])
+  const toggleTheme = () => {
+    const next = theme === 'light' ? 'dark' : 'light'
+    setTheme(next)
+    document.documentElement.dataset.theme = next
+    window.localStorage.setItem('gnosis-theme', next)
+  }
 
   // Whether the viewport is below the lg breakpoint (< 1024 px).
   // Starts false so the SSR/first-paint uses the desktop (non-overlay) path;
@@ -159,7 +163,7 @@ export default function ChatPage() {
      *   bg-surface  #242220  ← header + input bar (one step lighter)
      *   bg-elevated #2d2b29  ← textarea, cards (two steps lighter)
      */
-    <div className="flex flex-row h-[100dvh] md:h-screen w-[100vw] max-w-none bg-base overflow-hidden">
+    <div className="app-shell flex flex-row h-[100dvh] md:h-screen w-[100vw] max-w-none bg-base overflow-hidden">
 
       {/*
        * Single <Sidebar> handles both modes internally:
@@ -207,14 +211,14 @@ export default function ChatPage() {
 
 
       {/* ── Main column ──────────────────────────────────────────────────────── */}
-      <div className="flex flex-col flex-1 min-w-0 min-h-0 relative">
+      <div className="app-main flex flex-col flex-1 min-w-0 min-h-0 relative">
 
         {isMemoryOpen && <MemoryPanel facts={memoryFacts} error={memoryError} onRefresh={requestMemories} onEdit={editMemory} onForget={forgetMemory} onClose={() => setIsMemoryOpen(false)} />}
 
         {/* ── Mobile header — rendered via JS state, not CSS breakpoints ──────── */}
         {/*    CSS md: breakpoints are unreliable without a viewport meta tag    */}
         {isMobile && (
-          <header className="flex flex-shrink-0 items-center justify-between
+          <header className="app-header flex flex-shrink-0 items-center justify-between
                              px-3 h-14 z-20
                              pt-[env(safe-area-inset-top)]
                              min-h-[calc(56px+env(safe-area-inset-top))]
@@ -234,7 +238,7 @@ export default function ChatPage() {
               </button>
 
               <div className="w-px h-4 bg-white/[0.08] mx-1" />
-              <BrandMark size={20} />
+              <BrandMark size={30} />
               <span className="hidden min-[380px]:inline text-xs font-medium text-foreground tracking-tight ml-1 truncate">
                 Gnosis
               </span>
@@ -245,6 +249,7 @@ export default function ChatPage() {
                 <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
               </div>
               <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-muted hover:bg-white/[0.06] hover:text-foreground" title="Project memory" aria-label="Project memory" aria-expanded={isMemoryOpen}><BookOpen size={16} /></button>
+              <button onClick={toggleTheme} className="app-theme-toggle min-h-11 min-w-11 rounded-lg flex items-center justify-center" title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}>{theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}</button>
               <button
                 onClick={handleClear}
                 title="Clear chat and start a new conversation"
@@ -261,7 +266,7 @@ export default function ChatPage() {
 
         {/* ── Desktop header ─────────────────────────────────────────────────── */}
         {!isMobile && (
-        <header className="flex flex-shrink-0 items-center justify-between px-3 h-[52px] z-20 border-b border-white/[0.06] bg-surface">
+        <header className="app-header flex flex-shrink-0 items-center justify-between px-3 h-[72px] z-20 border-b border-white/[0.06] bg-surface">
 
           <div className="flex items-center gap-1">
 
@@ -306,8 +311,8 @@ export default function ChatPage() {
 
             <div className="w-px h-4 bg-white/[0.08] mx-1.5" />
 
-            <BrandMark size={24} />
-            <span className="text-sm font-medium text-foreground tracking-tight ml-1.5">
+            <BrandMark size={36} />
+            <span className="app-brand text-sm font-medium text-foreground tracking-tight ml-1.5">
               Gnosis
             </span>
           </div>
@@ -315,6 +320,7 @@ export default function ChatPage() {
           <div className="flex items-center gap-2">
             <StatusPill wsStatus={wsStatus} agentStatus={agentStatus} telemetry={wsTelemetry} />
             <button onClick={() => { setIsMemoryOpen(true); requestMemories() }} className="flex min-h-11 items-center gap-2 rounded-lg px-2 text-xs text-muted hover:bg-white/[0.06] hover:text-foreground" title="Project memory" aria-expanded={isMemoryOpen}><BookOpen size={15} />Memory</button>
+            <button onClick={toggleTheme} className="app-theme-toggle min-w-11 min-h-11 rounded-lg flex items-center justify-center" title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button>
             <button
               onClick={handleClear}
               title="Clear chat and start a new conversation"
@@ -328,7 +334,7 @@ export default function ChatPage() {
         )}
 
         {/* ── Message list ──────────────────────────────────────────────────── */}
-        <div ref={messagesContainerRef} className="flex-1 overflow-y-auto px-4 pt-6 pb-8 md:pb-6 z-10 relative">
+        <div ref={messagesContainerRef} className="app-messages flex-1 overflow-y-auto px-4 pt-6 pb-8 md:pb-6 z-10 relative">
 
           {/* ── Welcome / empty state ── */}
           {messages.length === 0 && (
@@ -336,15 +342,15 @@ export default function ChatPage() {
               initial={{ opacity: 0, y: 14 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.08, ...SPRING }}
-              className="flex flex-col items-center justify-end min-h-full text-center gap-3 pb-3"
+              className="app-welcome flex flex-col items-center justify-center min-h-full text-center gap-3 pb-3"
             >
-              <BrandMark size={isMobile ? 30 : 38} />
 
               {/* Serif greeting */}
               <div className="space-y-2">
-                <h1 className="font-serif text-[clamp(2rem,9vw,2.4rem)] md:text-[2.75rem] leading-[1.08] font-normal text-foreground">
-                  {greeting}
+                <h1 className="app-welcome-title text-[clamp(2rem,9vw,2.4rem)] md:text-[2.75rem] leading-[1.08] font-semibold text-foreground">
+                  Welcome to Gnosis
                 </h1>
+                <p className="app-welcome-subtitle text-muted">Your AI partner for thinking, creating, and getting things done.</p>
               </div>
 
             </motion.div>
@@ -373,9 +379,9 @@ export default function ChatPage() {
         </div>
 
         {/* ── Input bar ─────────────────────────────────────────────────────── */}
-        <div className={showCenteredComposer
+        <div className={`app-input-wrap ${showCenteredComposer
           ? 'flex-shrink-0 px-4 pt-2 pb-[max(18px,env(safe-area-inset-bottom))] md:pb-[clamp(28px,10vh,88px)] z-20 bg-base'
-          : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'}>
+          : 'flex-shrink-0 px-4 pb-6 pt-4 z-20 bg-surface'}`}>
 
           {wsStatus === 'disconnected' && (
             <div role="alert" className="pointer-events-auto w-full max-w-3xl mx-auto mb-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/20 bg-red-500/[0.07] px-3 py-2 text-sm text-red-300">
@@ -405,9 +411,9 @@ export default function ChatPage() {
           </AnimatePresence>
 
           {/* Floating composer panel */}
-          <div className="max-w-3xl mx-auto w-full">
+          <div className="app-input-stack max-w-3xl mx-auto w-full">
             <div
-              className={`bg-elevated border border-white/[0.10] ${showCenteredComposer && isMobile ? 'rounded-[30px]' : 'rounded-2xl'}`}
+              className={`app-composer bg-elevated border border-white/[0.10] ${showCenteredComposer && isMobile ? 'rounded-[30px]' : 'rounded-2xl'}`}
               style={{ boxShadow: 'var(--shadow-primary-lg)' }}
             >
               <textarea
@@ -499,7 +505,7 @@ export default function ChatPage() {
                 <div className="grid w-full max-w-[370px] grid-cols-2 gap-2 md:flex md:max-w-none md:justify-center">
                   {QUICK_ACTIONS.map((action) => (
                     <button key={action.label} onClick={() => handleQuickAction(action.prompt)}
-                      className="min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted transition-colors hover:border-white/20 hover:text-foreground">
+                      className="app-action min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted transition-colors hover:border-white/20 hover:text-foreground">
                       {action.label}
                     </button>
                   ))}
@@ -511,7 +517,7 @@ export default function ChatPage() {
                 </button>
                 {showMoreActions && MORE_ACTIONS.map((action) => (
                   <button key={action.label} onClick={() => handleQuickAction(action.prompt)}
-                    className="min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted hover:text-foreground">
+                    className="app-action min-h-11 rounded-full border border-white/10 px-4 py-2 text-sm text-muted hover:text-foreground">
                     {action.label}
                   </button>
                 ))}

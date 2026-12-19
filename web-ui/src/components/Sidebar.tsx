@@ -54,7 +54,7 @@ function SidebarContent({
       <div className="flex-shrink-0 px-3 pt-4 pb-3">
         <button
           onClick={onNew}
-          className="
+          className="app-new-chat
             w-full flex items-center justify-center gap-2
             px-4 min-h-11 rounded-lg
             text-sm font-medium text-foreground
@@ -69,7 +69,7 @@ function SidebarContent({
         </button>
       </div>
 
-      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }} className="mx-3 mb-2" />
+      <div className="app-sidebar-divider mx-3 mb-2" />
 
       <p
         className="px-4 pb-1.5 text-xs font-medium uppercase tracking-wider text-muted"
@@ -88,7 +88,7 @@ function SidebarContent({
             <div
               key={conv.id}
               className={`
-                group relative flex items-center gap-1
+                app-conversation group relative flex items-center gap-1
                 px-2 mx-2 rounded-lg
                 transition-colors duration-150
                 ${isActive ? 'bg-primary/[0.12] border border-primary/20' : 'border border-transparent hover:bg-white/[0.05]'}
@@ -173,10 +173,9 @@ export function Sidebar({
         aria-label="Conversations"
         aria-hidden={!isOpen}
         inert={!isOpen}
-        className="fixed inset-y-0 left-0 z-50 max-w-[320px] min-w-[250px] bg-sidebar"
+        className="app-sidebar fixed inset-y-0 left-0 z-50 max-w-[320px] min-w-[250px] bg-sidebar"
         style={{
           width: MOBILE_SIDEBAR_WIDTH,
-          borderRight: '1px solid rgba(255,255,255,0.08)',
         }}
       >
         <SidebarContent {...contentProps} />
@@ -192,8 +191,7 @@ export function Sidebar({
       aria-label="Conversations"
       aria-hidden={!isOpen}
       inert={!isOpen}
-      className="relative z-20 h-full flex-shrink-0 overflow-hidden bg-sidebar"
-      style={{ borderRight: '1px solid rgba(255,255,255,0.08)' }}
+      className="app-sidebar relative z-20 h-full flex-shrink-0 overflow-hidden bg-sidebar"
     >
       <motion.div
         animate={{ opacity: isOpen ? 1 : 0 }}
