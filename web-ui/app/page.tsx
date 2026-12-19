@@ -16,6 +16,7 @@ import { MemoryPanel } from '@/src/components/MemoryPanel'
 import { StatusPill } from '@/src/components/StatusPill'
 import { ThinkingRow } from '@/src/components/ThinkingRow'
 import { BrandMark } from '@/src/components/BrandMark'
+import { SettingsDialog } from '@/src/components/SettingsDialog'
 
 // ── Presentation helpers (no state, no side-effects) ──────────────────────────
 
@@ -32,6 +33,7 @@ const MORE_ACTIONS = [
 
 export default function ChatPage() {
   const [isMemoryOpen, setIsMemoryOpen] = useState(false)
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [showMoreActions, setShowMoreActions] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
   useEffect(() => {
@@ -185,7 +187,12 @@ export default function ChatPage() {
           }
         }}
         onNew={handleNew}
+        onOpenSettings={() => {
+          if (isMobile) setIsSidebarOpen(false)
+          setIsSettingsOpen(true)
+        }}
       />
+      {isSettingsOpen && <SettingsDialog onClose={() => setIsSettingsOpen(false)} />}
       {deletedConversation && (
         <div role="status" className="fixed bottom-4 left-4 z-[60] flex items-center gap-3 rounded-xl border border-white/10 bg-elevated px-4 py-3 text-sm text-foreground shadow-lg">
           Conversation deleted.

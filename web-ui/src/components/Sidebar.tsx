@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { SquarePen, Trash2 } from 'lucide-react'
+import { Settings2, SquarePen, Trash2 } from 'lucide-react'
 import type { ConversationRecord } from '@/src/types'
 
 const EASE: [number, number, number, number] = [0.4, 0, 0.2, 1]
@@ -34,16 +34,19 @@ interface SidebarProps {
   onSelect: (c: ConversationRecord) => void
   onDelete: (id: string) => void
   onNew: () => void
+  onOpenSettings: () => void
 }
 
 function SidebarContent({
   onNew,
+  onOpenSettings,
   displayList,
   activeId,
   onSelect,
   onDelete,
 }: {
   onNew: () => void
+  onOpenSettings: () => void
   displayList: ConversationRecord[]
   activeId: string | null
   onSelect: (c: ConversationRecord) => void
@@ -66,6 +69,13 @@ function SidebarContent({
         >
           <SquarePen size={16} strokeWidth={1.8} />
           New Chat
+        </button>
+        <button
+          onClick={onOpenSettings}
+          className="app-settings-link mt-2 w-full min-h-11 flex items-center gap-3 rounded-xl px-4 text-sm text-muted transition-colors hover:text-foreground"
+        >
+          <Settings2 size={17} strokeWidth={1.8} />
+          Settings
         </button>
       </div>
 
@@ -152,6 +162,7 @@ export function Sidebar({
   onSelect,
   onDelete,
   onNew,
+  onOpenSettings,
 }: SidebarProps) {
   const [mounted, setMounted] = useState(false)
 
@@ -161,7 +172,7 @@ export function Sidebar({
   }, [])
 
   const displayList = mounted ? conversations : []
-  const contentProps = { onNew, displayList, activeId, onSelect, onDelete }
+  const contentProps = { onNew, onOpenSettings, displayList, activeId, onSelect, onDelete }
 
   if (isMobile) {
     return (

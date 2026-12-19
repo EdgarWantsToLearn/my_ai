@@ -243,6 +243,28 @@ html, body {
 }
 .app-new-chat:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .app-new-chat svg { color: var(--accent); }
+.app-settings-link:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.app-settings-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 28px;
+  border: 1px solid var(--border-default);
+  border-radius: 24px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: 0 24px 80px rgba(8, 24, 55, .22);
+  backdrop-filter: blur(28px) saturate(145%);
+}
+.app-settings-dialog::backdrop {
+  background: rgba(15, 33, 69, .28);
+  backdrop-filter: blur(12px);
+}
+:root[data-theme="dark"] .app-settings-dialog::backdrop { background: rgba(2, 9, 23, .6); }
+.app-settings-close { color: var(--text-secondary); background: var(--bg-elevated); }
+.app-settings-close:hover { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)); }
 .app-conversation[aria-current], .app-conversation:has([aria-current="page"]) { background: color-mix(in srgb, var(--accent) 11%, transparent); border-color: transparent; }
 .app-conversation:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .app-messages { background: transparent; }
