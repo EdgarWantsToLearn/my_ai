@@ -1,57 +1,43 @@
-﻿import { renderHook, act } from '@testing-library/react'
-import { useConversations } from '@/src/hooks/useConversations'
+import { act, renderHook } from '@testing-library/react'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { useConversations } from './useConversations'
 import type { Msg } from '@/src/types'
 
-const userMessage: Msg = {
-  id: 'u1',
-  ts: Date.now(),
-  kind: 'user',
-  text: 'My first prompt',
-}
+const messages: Msg[] = [{ id: 'm1', ts: 1, kind: 'user', text: 'Original prompt' }]
 
-const aiMessage: Msg = {
-  id: 'a1',
-  ts: Date.now(),
-  kind: 'ai',
-  text: 'Answer',
-  streaming: false,
-}
+describe('useConversations organization', () => {
+  beforeEach(() => localStorage.clear())
 
-describe('useConversations', () => {
   it('loads saved conversations from localStorage on init', () => {
     localStorage.setItem('my_ai_conversations', JSON.stringify([
-      { id: 'c1', title: 'Saved', ts: 1, messages: [userMessage] },
+      { id: 'c1', title: 'Saved', ts: 1, messages },
     ]))
-
     const { result } = renderHook(() => useConversations())
     expect(result.current.conversations).toHaveLength(1)
     expect(result.current.conversations[0].title).toBe('Saved')
   })
 
-  it('saves and deletes a conversation', () => {
+  it('saves, deletes and restores a conversation', () => {
     const { result } = renderHook(() => useConversations())
-
     let id: string | null = null
-    act(() => {
-      id = result.current.saveConversation([userMessage, aiMessage], null)
-    })
-
-    expect(id).toBeTruthy()
+    act(() => { id = result.current.saveConversation(messages) })
     expect(result.current.conversations).toHaveLength(1)
-
-    act(() => {
-      result.current.deleteConversation(id as string)
-    })
-
+    act(() => result.current.deleteConversation(id!))
     expect(result.current.conversations).toHaveLength(0)
     expect(result.current.deletedConversation?.id).toBe(id)
-
-    act(() => {
-      result.current.undoDelete()
-    })
-
-    expect(result.current.conversations).toHaveLength(1)
+    act(() => result.current.undoDelete())
     expect(result.current.conversations[0].id).toBe(id)
     expect(JSON.parse(localStorage.getItem('my_ai_conversations') ?? '[]')).toHaveLength(1)
+  })
+
+  it('keeps a custom title, pin and archive state after autosave', () => {
+    const { result } = renderHook(() => useConversations())
+    let id: string | null = null
+    act(() => { id = result.current.saveConversation(messages) })
+    expect(id).toBeTruthy()
+    act(() => result.current.updateConversation(id!, { title: 'My title', pinned: true, archived: true }))
+    act(() => result.current.saveConversation(messages, id))
+    expect(result.current.conversations[0]).toMatchObject({ title: 'My title', pinned: true, archived: true })
+    expect(JSON.parse(localStorage.getItem('my_ai_conversations') ?? '[]')[0].title).toBe('My title')
   })
 })

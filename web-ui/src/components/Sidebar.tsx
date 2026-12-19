@@ -1,9 +1,12 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { motion } from 'framer-motion'
-import { Settings2, SquarePen, Trash2 } from 'lucide-react'
+import { Archive, Download, MoreHorizontal, Pin, Search, Settings2, Share2, SquarePen, Trash2 } from 'lucide-react'
 import type { ConversationRecord } from '@/src/types'
+import { filterConversations } from '@/src/lib/conversationUtils'
+import { downloadConversation, shareConversation } from '@/src/lib/conversationExport'
 
 const EASE: [number, number, number, number] = [0.4, 0, 0.2, 1]
 const DESKTOP_SIDEBAR_WIDTH = 260
@@ -35,11 +38,13 @@ interface SidebarProps {
   onDelete: (id: string) => void
   onNew: () => void
   onOpenSettings: () => void
+  onUpdateConversation: (id: string, patch: Partial<Pick<ConversationRecord, 'title' | 'pinned' | 'archived'>>) => void
 }
 
 function SidebarContent({
   onNew,
   onOpenSettings,
+  onUpdateConversation,
   displayList,
   activeId,
   onSelect,
@@ -47,11 +52,34 @@ function SidebarContent({
 }: {
   onNew: () => void
   onOpenSettings: () => void
+  onUpdateConversation: (id: string, patch: Partial<Pick<ConversationRecord, 'title' | 'pinned' | 'archived'>>) => void
   displayList: ConversationRecord[]
   activeId: string | null
   onSelect: (c: ConversationRecord) => void
   onDelete: (id: string) => void
 }) {
+  const [query, setQuery] = useState('')
+  const [showArchived, setShowArchived] = useState(false)
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null)
+  const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
+  const [notice, setNotice] = useState('')
+  const selectedConversation = displayList.find((conversation) => conversation.id === openMenuId)
+  useEffect(() => {
+    if (!openMenuId) return
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpenMenuId(null) }
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.app-conversation-menu, [aria-label^="More options:"]')) setOpenMenuId(null)
+    }
+    document.addEventListener('keydown', closeOnEscape)
+    document.addEventListener('mousedown', closeOnOutsideClick)
+    return () => {
+      document.removeEventListener('keydown', closeOnEscape)
+      document.removeEventListener('mousedown', closeOnOutsideClick)
+    }
+  }, [openMenuId])
+  const visibleList = filterConversations(displayList, query)
+    .filter((conversation) => query.trim() ? true : Boolean(conversation.archived) === showArchived)
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.ts - a.ts)
   return (
     <div className="w-full h-full flex flex-col">
       <div className="flex-shrink-0 px-3 pt-4 pb-3">
@@ -80,19 +108,26 @@ function SidebarContent({
       </div>
 
       <div className="app-sidebar-divider mx-3 mb-2" />
+      {notice && <p role="status" className="px-4 pb-2 text-xs text-muted">{notice}</p>}
+
+      <label className="app-sidebar-search mx-3 mb-3 flex min-h-11 items-center gap-2 rounded-xl px-3 text-muted">
+        <Search size={16} aria-hidden="true" />
+        <input value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search conversations" placeholder="Search conversations" className="min-w-0 w-full bg-transparent text-sm text-foreground outline-none placeholder:text-hint" />
+      </label>
 
       <p
         className="px-4 pb-1.5 text-xs font-medium uppercase tracking-wider text-muted"
       >
-        Recents
+        {showArchived ? 'Archived' : 'Recents'}
       </p>
+      <button type="button" className="mx-3 mb-2 min-h-11 rounded-lg px-2 text-left text-xs text-muted hover:text-foreground" onClick={() => setShowArchived((value) => !value)}>{showArchived ? 'Show recents' : 'Show archived'}</button>
 
       <div className="flex-1 overflow-y-auto pb-4">
-        {displayList.length === 0 && (
-          <p className="px-4 py-2 text-sm text-muted">No chats yet</p>
+        {visibleList.length === 0 && (
+          <p className="px-4 py-2 text-sm text-muted">{query ? 'No matching chats' : showArchived ? 'No archived chats' : 'No chats yet'}</p>
         )}
 
-        {displayList.map((conv) => {
+        {visibleList.map((conv) => {
           const isActive = activeId === conv.id
           return (
             <div
@@ -124,13 +159,18 @@ function SidebarContent({
                   ${isActive ? 'text-foreground' : 'text-muted group-hover:text-foreground'}
                 `}
                 >
-                  {conv.title}
+                  {conv.pinned ? '📌 ' : ''}{conv.title}
                 </p>
                 <p className="text-xs mt-1 text-hint">
                   {relativeTime(conv.ts)}
                 </p>
               </button>
 
+              <button type="button" aria-label={`More options: ${conv.title}`} aria-expanded={openMenuId === conv.id} onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect()
+                setMenuPosition({ left: Math.max(8, Math.min(rect.right - 190, window.innerWidth - 198)), top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 288)) })
+                setOpenMenuId(openMenuId === conv.id ? null : conv.id)
+              }} className="flex-shrink-0 min-w-11 min-h-11 rounded-md flex items-center justify-center text-muted hover:text-foreground"><MoreHorizontal size={17} /></button>
               <button
                 onClick={(e) => {
                   e.stopPropagation()
@@ -150,6 +190,14 @@ function SidebarContent({
           )
         })}
       </div>
+      {selectedConversation && createPortal(<div role="menu" aria-label={`Actions for ${selectedConversation.title}`} className="app-conversation-menu fixed z-[80] w-[190px] rounded-xl p-1 shadow-xl" style={menuPosition}>
+        <button type="button" role="menuitem" onClick={() => { const title = window.prompt('Rename conversation', selectedConversation.title)?.trim(); if (title) onUpdateConversation(selectedConversation.id, { title: title.slice(0, 80) }); setOpenMenuId(null) }} className="w-full min-h-11 rounded-lg px-3 text-left text-sm hover:bg-primary/10">Rename</button>
+        <button type="button" role="menuitem" onClick={() => { onUpdateConversation(selectedConversation.id, { pinned: !selectedConversation.pinned }); setOpenMenuId(null) }} className="w-full min-h-11 flex items-center gap-2 rounded-lg px-3 text-left text-sm hover:bg-primary/10"><Pin size={14} />{selectedConversation.pinned ? 'Unpin' : 'Pin'}</button>
+        <button type="button" role="menuitem" onClick={() => { onUpdateConversation(selectedConversation.id, { archived: !selectedConversation.archived }); setOpenMenuId(null) }} className="w-full min-h-11 flex items-center gap-2 rounded-lg px-3 text-left text-sm hover:bg-primary/10"><Archive size={14} />{selectedConversation.archived ? 'Unarchive' : 'Archive'}</button>
+        <button type="button" role="menuitem" onClick={() => { downloadConversation(selectedConversation, 'md'); setOpenMenuId(null) }} className="w-full min-h-11 flex items-center gap-2 rounded-lg px-3 text-left text-sm hover:bg-primary/10"><Download size={14} />Export Markdown</button>
+        <button type="button" role="menuitem" onClick={() => { downloadConversation(selectedConversation, 'json'); setOpenMenuId(null) }} className="w-full min-h-11 flex items-center gap-2 rounded-lg px-3 text-left text-sm hover:bg-primary/10"><Download size={14} />Export JSON</button>
+        <button type="button" role="menuitem" onClick={() => { void shareConversation(selectedConversation).then(setNotice).catch((error: unknown) => { if (!(error instanceof DOMException && error.name === 'AbortError')) setNotice('Could not share this conversation') }); setOpenMenuId(null) }} className="w-full min-h-11 flex items-center gap-2 rounded-lg px-3 text-left text-sm hover:bg-primary/10"><Share2 size={14} />Share text</button>
+      </div>, document.body, `conversation-menu-${selectedConversation.id}`)}
     </div>
   )
 }
@@ -163,6 +211,7 @@ export function Sidebar({
   onDelete,
   onNew,
   onOpenSettings,
+  onUpdateConversation,
 }: SidebarProps) {
   const [mounted, setMounted] = useState(false)
 
@@ -172,7 +221,7 @@ export function Sidebar({
   }, [])
 
   const displayList = mounted ? conversations : []
-  const contentProps = { onNew, onOpenSettings, displayList, activeId, onSelect, onDelete }
+  const contentProps = { onNew, onOpenSettings, onUpdateConversation, displayList, activeId, onSelect, onDelete }
 
   if (isMobile) {
     return (

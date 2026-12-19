@@ -263,6 +263,21 @@ export function useAgent() {
     if (textareaRef.current) textareaRef.current.style.height = '44px'
   }, [input, wsStatus, agentStatus])
 
+  const editUserMessage = useCallback((id: string, text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    setMessages((previous) => previous.map((message) => message.id === id && message.kind === 'user' ? { ...message, text: trimmed } : message))
+  }, [])
+
+  const askAgain = useCallback((text: string) => {
+    const ws = wsRef.current
+    if (!text.trim() || wsStatus !== 'connected' || !ws || ws.readyState !== WebSocket.OPEN || agentStatus !== 'idle') return
+    ws.send(JSON.stringify({ message: text.trim() }))
+    setMessages((previous) => [...previous, { id: uid(), ts: Date.now(), kind: 'user', text: text.trim() }])
+    streamIdRef.current = null
+    setAgentStatus('thinking')
+  }, [wsStatus, agentStatus])
+
   const handleInterrupt = useCallback(() => {
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -323,6 +338,8 @@ export function useAgent() {
     retryConnection,
     canSend,
     handleSend,
+    editUserMessage,
+    askAgain,
     handleInterrupt,
     handleReset,
     loadConversation,

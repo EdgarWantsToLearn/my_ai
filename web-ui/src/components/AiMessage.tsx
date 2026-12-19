@@ -9,7 +9,7 @@ import { MD } from './CodeBlock'
 import { BrandMark } from './BrandMark'
 import type { AiMsg } from '@/src/types'
 
-export function AiMessage({ msg }: { msg: AiMsg }) {
+export function AiMessage({ msg, onAskAgain, canAskAgain }: { msg: AiMsg; onAskAgain?: () => void; canAskAgain?: boolean }) {
   const plan = msg.streaming ? null : extractPlan(msg.text)
   const displayText = getDisplayText(msg.text, msg.streaming)
 
@@ -50,6 +50,10 @@ export function AiMessage({ msg }: { msg: AiMsg }) {
         }
 
         {msg.streaming && <TypingDots />}
+        {!msg.streaming && bodyText && <div className="mt-3 flex gap-2 text-xs text-muted">
+          <button type="button" className="app-message-action" onClick={() => void navigator.clipboard.writeText(bodyText)}>Copy response</button>
+          {onAskAgain && <button type="button" className="app-message-action" disabled={!canAskAgain} onClick={onAskAgain}>Ask again</button>}
+        </div>}
       </div>
     </motion.div>
   )

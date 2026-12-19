@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUp, BookOpen, RotateCcw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square, Moon, Sun } from 'lucide-react'
+import { ArrowUp, BookOpen, RotateCcw, MessageSquare, PanelLeft, PanelLeftClose, Menu, Square, Moon, Sun, Paperclip } from 'lucide-react'
 import { SPRING } from '@/src/lib/constants'
 import { useAgent } from '@/src/hooks/useAgent'
 import { useConversations } from '@/src/hooks/useConversations'
@@ -17,6 +17,7 @@ import { StatusPill } from '@/src/components/StatusPill'
 import { ThinkingRow } from '@/src/components/ThinkingRow'
 import { BrandMark } from '@/src/components/BrandMark'
 import { SettingsDialog } from '@/src/components/SettingsDialog'
+import { readTextAttachment, TEXT_ATTACHMENT_ACCEPT } from '@/src/lib/textAttachment'
 
 // ── Presentation helpers (no state, no side-effects) ──────────────────────────
 
@@ -35,19 +36,29 @@ export default function ChatPage() {
   const [isMemoryOpen, setIsMemoryOpen] = useState(false)
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [showMoreActions, setShowMoreActions] = useState(false)
+  const [attachmentNotice, setAttachmentNotice] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
+  const [compact, setCompact] = useState(false)
   useEffect(() => {
     const saved = window.localStorage.getItem('gnosis-theme')
     const next = saved === 'dark' ? 'dark' : 'light'
     document.documentElement.dataset.theme = next
-    const frame = requestAnimationFrame(() => setTheme(next))
+    const savedCompact = window.localStorage.getItem('gnosis-compact') === 'true'
+    document.documentElement.dataset.density = savedCompact ? 'compact' : 'comfortable'
+    const frame = requestAnimationFrame(() => { setTheme(next); setCompact(savedCompact) })
     return () => cancelAnimationFrame(frame)
   }, [])
-  const toggleTheme = () => {
-    const next = theme === 'light' ? 'dark' : 'light'
+  const changeTheme = (next: 'light' | 'dark') => {
     setTheme(next)
     document.documentElement.dataset.theme = next
     window.localStorage.setItem('gnosis-theme', next)
+  }
+  const toggleTheme = () => changeTheme(theme === 'light' ? 'dark' : 'light')
+  const changeCompact = (next: boolean) => {
+    setCompact(next)
+    document.documentElement.dataset.density = next ? 'compact' : 'comfortable'
+    window.localStorage.setItem('gnosis-compact', String(next))
   }
 
   // Whether the viewport is below the lg breakpoint (< 1024 px).
@@ -91,11 +102,11 @@ export default function ChatPage() {
     messages, input, setInput, memoryFacts, memoryError,
     requestMemories, editMemory, forgetMemory,
     wsStatus, agentStatus, wsTelemetry, canSend, retryConnection,
-    handleSend, handleInterrupt, handleReset, loadConversation,
+    handleSend, editUserMessage, askAgain, handleInterrupt, handleReset, loadConversation,
     textareaRef, bottomRef, messagesContainerRef,
   } = useAgent()
 
-  const { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete } = useConversations()
+  const { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete, updateConversation } = useConversations()
 
   // Track the active conversation id across renders for the auto-save effect
   const activeConvIdRef = useRef<string | null>(null)
@@ -133,6 +144,18 @@ export default function ChatPage() {
     if (input.trim()) return
     setInput(prompt)
     textareaRef.current?.focus()
+  }
+
+  const addTextFile = async (file: File | undefined) => {
+    if (!file) return
+    try {
+      const attachment = await readTextAttachment(file)
+      setInput((current) => current ? `${current}\n\n${attachment}` : attachment)
+      setAttachmentNotice(`${file.name} added to your draft`)
+      textareaRef.current?.focus()
+    } catch (error) {
+      setAttachmentNotice(error instanceof Error ? error.message : 'Could not read the file.')
+    }
   }
 
   // ── Select past conversation ───────────────────────────────────────────────
@@ -187,12 +210,13 @@ export default function ChatPage() {
           }
         }}
         onNew={handleNew}
+        onUpdateConversation={updateConversation}
         onOpenSettings={() => {
           if (isMobile) setIsSidebarOpen(false)
           setIsSettingsOpen(true)
         }}
       />
-      {isSettingsOpen && <SettingsDialog onClose={() => setIsSettingsOpen(false)} />}
+      {isSettingsOpen && <SettingsDialog onClose={() => setIsSettingsOpen(false)} theme={theme} onThemeChange={changeTheme} compact={compact} onCompactChange={changeCompact} />}
       {deletedConversation && (
         <div role="status" className="fixed bottom-4 left-4 z-[60] flex items-center gap-3 rounded-xl border border-white/10 bg-elevated px-4 py-3 text-sm text-foreground shadow-lg">
           Conversation deleted.
@@ -368,8 +392,8 @@ export default function ChatPage() {
             <AnimatePresence initial={false}>
               {messages.map((msg) => (
                 <div key={msg.id}>
-                  {msg.kind === 'user'  && <UserMessage    msg={msg} />}
-                  {msg.kind === 'ai'   && <AiMessage       msg={msg} />}
+                  {msg.kind === 'user'  && <UserMessage    msg={msg} onEdit={(text) => editUserMessage(msg.id, text)} onUseInNewChat={() => { handleNew(); setInput(msg.text) }} />}
+                  {msg.kind === 'ai'   && <AiMessage       msg={msg} onAskAgain={() => { const previous = messages.slice(0, messages.indexOf(msg)).reverse().find((item) => item.kind === 'user'); if (previous?.kind === 'user') askAgain(previous.text) }} canAskAgain={wsStatus === 'connected' && agentStatus === 'idle'} />}
                   {msg.kind === 'tool' && <ToolCard         msg={msg} />}
                   {msg.kind === 'input'&& <InputPromptCard msg={msg} />}
                   {msg.kind === 'error'&& <ErrorCard        msg={msg} />}
@@ -459,7 +483,11 @@ export default function ChatPage() {
               />
 
               {/* Bottom toolbar */}
-              <div className="flex items-center justify-end px-3 pb-3">
+              <div className="flex items-center justify-between px-3 pb-3">
+                <div>
+                  <input ref={fileInputRef} type="file" accept={TEXT_ATTACHMENT_ACCEPT} className="sr-only" tabIndex={-1} aria-hidden="true" onChange={(event) => { void addTextFile(event.target.files?.[0]); event.target.value = '' }} />
+                  <button type="button" onClick={() => fileInputRef.current?.click()} title="Attach text or code file" aria-label="Attach text or code file" className="app-message-action min-w-11 min-h-11 flex items-center justify-center"><Paperclip size={17} /></button>
+                </div>
                 <AnimatePresence mode="wait" initial={false}>
                   {(agentStatus === 'thinking' || agentStatus === 'streaming') && messages.length > 0 ? (
                     <motion.button
@@ -506,6 +534,8 @@ export default function ChatPage() {
                 </AnimatePresence>
               </div>
             </div>
+
+            {attachmentNotice && <p role="status" className="mt-2 text-xs text-muted">{attachmentNotice}</p>}
 
             {showCenteredComposer && !input.trim() && (
               <div className="mt-3 flex flex-col items-center gap-2">

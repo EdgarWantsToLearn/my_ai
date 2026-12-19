@@ -32,7 +32,8 @@ export function useConversations() {
 
     setConversations((prev) => {
       const exists = prev.some((c) => c.id === id)
-      const updated: ConversationRecord = { id, title, ts: Date.now(), messages }
+      const current = prev.find((c) => c.id === id)
+      const updated: ConversationRecord = { id, title: current?.title ?? title, ts: Date.now(), messages, pinned: current?.pinned, archived: current?.archived }
       const next = exists
         ? prev.map((c) => (c.id === id ? updated : c))
         : [updated, ...prev]
@@ -62,5 +63,13 @@ export function useConversations() {
     setDeletedConversation(null)
   }, [deletedConversation])
 
-  return { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete }
+  const updateConversation = useCallback((id: string, patch: Partial<Pick<ConversationRecord, 'title' | 'pinned' | 'archived'>>) => {
+    setConversations((prev) => {
+      const next = prev.map((conversation) => conversation.id === id ? { ...conversation, ...patch } : conversation)
+      persist(next)
+      return next
+    })
+  }, [])
+
+  return { conversations, saveConversation, deleteConversation, deletedConversation, undoDelete, updateConversation }
 }

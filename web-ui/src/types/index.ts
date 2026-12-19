@@ -19,6 +19,8 @@ export interface ConversationRecord {
   title: string   // first user message, max 50 chars
   ts: number      // Date.now() at save time
   messages: Msg[]
+  pinned?: boolean
+  archived?: boolean
 }
 
 export interface WsTelemetry {

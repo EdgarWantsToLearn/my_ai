@@ -89,6 +89,22 @@ describe('useAgent', () => {
     expect(result.current.agentStatus).toBe('idle')
   })
 
+  it('edits local message text and asks the agent again as a new turn', () => {
+    const { result } = renderHook(() => useAgent())
+    const ws = MockWebSocket.instances[0]
+    act(() => ws.open())
+    act(() => result.current.setInput('first question'))
+    act(() => result.current.handleSend())
+    const original = result.current.messages.find((message) => message.kind === 'user')
+    expect(original).toBeTruthy()
+    act(() => ws.emitMessage({ type: 'done', response: 'first answer' }))
+    act(() => result.current.editUserMessage(original!.id, 'edited question'))
+    expect(result.current.messages.find((message) => message.id === original!.id)).toMatchObject({ text: 'edited question' })
+    act(() => result.current.askAgain('edited question'))
+    expect(ws.sent.map((frame) => JSON.parse(frame))).toContainEqual({ message: 'edited question' })
+    expect(result.current.messages.filter((message) => message.kind === 'user')).toHaveLength(2)
+  })
+
   it('completes a simulated chat from prompt through response and new chat', () => {
     const { result } = renderHook(() => useAgent())
     const ws = MockWebSocket.instances[0]

@@ -235,6 +235,9 @@ html, body {
   backdrop-filter: blur(24px) saturate(135%);
 }
 .app-sidebar-divider { border-top: 1px solid var(--border-subtle); }
+.app-sidebar-search { border: 1px solid var(--border-default); background: var(--bg-elevated); }
+.app-sidebar-search:focus-within { border-color: var(--accent); }
+.app-conversation-menu { border: 1px solid var(--border-default); background: var(--bg-overlay); color: var(--text-primary); }
 .app-new-chat {
   color: var(--text-primary);
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
@@ -265,6 +268,11 @@ html, body {
 :root[data-theme="dark"] .app-settings-dialog::backdrop { background: rgba(2, 9, 23, .6); }
 .app-settings-close { color: var(--text-secondary); background: var(--bg-elevated); }
 .app-settings-close:hover { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)); }
+.app-settings-choice { border: 1px solid var(--border-default); background: var(--bg-elevated); color: var(--text-primary); }
+.app-settings-choice[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)); color: var(--accent); }
+:root[data-density="compact"] .app-conversation button[aria-label^="Open conversation"] { padding-top: 5px; padding-bottom: 5px; }
+:root[data-density="compact"] .app-messages > .mx-auto { gap: 12px; }
+:root[data-density="compact"] .app-input-wrap { padding-bottom: 12px; }
 .app-conversation[aria-current], .app-conversation:has([aria-current="page"]) { background: color-mix(in srgb, var(--accent) 11%, transparent); border-color: transparent; }
 .app-conversation:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .app-messages { background: transparent; }
@@ -288,6 +296,9 @@ html, body {
   min-width: 150px;
 }
 .app-action:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated)); }
+.app-message-action { min-height: 44px; border-radius: 9px; padding: 6px 9px; color: var(--text-secondary); }
+.app-message-action:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.app-message-action:disabled { opacity: .45; cursor: not-allowed; }
 :root:not([data-theme="dark"]) .app-composer .bg-white\/\[0\.06\] { background: #dce5f4; }
 :root:not([data-theme="dark"]) .app-composer .text-hint { color: #647798; }
 
