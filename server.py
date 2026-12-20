@@ -509,6 +509,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             "response": outcome.response if not outcome.was_streamed else "",
                         })
 
+                except ValueError as exc:
+                    request_status = "invalid_request"
+                    needs_input = False
+                    await queue.put({
+                        "type": "error",
+                        "reason": "invalid_request",
+                        "message": str(exc),
+                        "request_id": request_id,
+                    })
+
                 except Exception as exc:
                     request_status = "exception"
                     logger.error("agent_exception type=%s", type(exc).__name__)

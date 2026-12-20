@@ -162,7 +162,18 @@ class TestMemoryConfirmation(AgentTestBase):
         await self.agent.run_task("Remember: the release is 2.3.4", on_text_chunk=streamed.append)
         self.mock_memory.add_user_fact.assert_called_once_with("the release is 2.3.4")
         self.mock_memory.save_exchange.assert_not_called()
-        self.assertEqual(streamed, ["Saved."])
+        self.assertEqual(streamed, ["Saved project memory: the release is 2.3.4"])
+
+    async def test_project_correction_confirms_stored_value(self):
+        self.mock_api.side_effect = [_text_response("I cannot update the database.")]
+        self.mock_memory.correct_user_fact.return_value = "project Bench97 uses port 8097"
+        streamed = []
+        outcome = await self.agent.run_task(
+            "Correction: project Bench97 uses port 8097, not 7097.", on_text_chunk=streamed.append,
+        )
+        self.assertEqual(outcome.response, "Updated project memory: project Bench97 uses port 8097")
+        self.assertEqual(streamed, [outcome.response])
+        self.mock_memory.correct_user_fact.assert_called_once()
 
 
 # ── Test 1: Simple text response ────────────────────────────────────────────────
@@ -356,6 +367,25 @@ class TestRepeatedFailedToolCall(AgentTestBase):
         self.assertEqual(outcome.reason, "done")
         self.assertIn("timed out", outcome.response)
         self.assertIn("exceeded", str(self.agent.history))
+
+
+class TestFileActionOrder(AgentTestBase):
+    async def test_write_waits_for_successful_source_read(self):
+        import agent.core as core
+        self.mock_api.side_effect = [
+            _tool_response("write_early", "write_file", {"path": "output.txt", "content": "ok"}),
+            _tool_response("read_source", "read_file", {"path": "source.txt"}),
+            _tool_response("write_later", "write_file", {"path": "output.txt", "content": "ok"}),
+            _text_response("Created output.txt"),
+        ]
+        def result(name, **kwargs):
+            return {"success": True, "content": "source"} if name == "read_file" else {"success": True, "verified": True}
+        self.mock_security.call.side_effect = result
+        with patch.object(core, "AUTO_RUN_DANGEROUS_TOOLS", True):
+            outcome = await self.agent.run_task("Read source.txt, then create output.txt containing exactly ok.")
+        self.assertEqual(outcome.reason, "done")
+        self.assertEqual([call.args[0] for call in self.mock_security.call.call_args_list], ["read_file", "write_file"])
+        self.assertIn("Read the requested source files", str(self.agent.history))
 
 
 # ── Test 3: finish_task stops the loop ──────────────────────────────────────────

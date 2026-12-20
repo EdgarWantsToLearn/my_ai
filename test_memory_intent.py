@@ -1,6 +1,13 @@
 import pytest
 from agent.memory_intent import parse_memory_intent
 
+
+def test_natural_port_correction_is_detected():
+    intent = parse_memory_intent("Correction: project Bench97 uses port 8097, not 7097.")
+    assert intent is not None
+    assert intent.action == "correct"
+    assert intent.content == "project Bench97 uses port 8097, not 7097"
+
 @pytest.mark.parametrize('message,action,scope,content', [
     ('Remember this fictional project fact: the deployment code name for Veloria is COBALT-731. Acknowledge briefly.', 'remember','project','the deployment code name for Veloria is COBALT-731'),
     ('Mémorise ceci : le nom de code de Veloria est COBALT-731.', 'remember','project','le nom de code de Veloria est COBALT-731'),

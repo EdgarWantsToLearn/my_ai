@@ -3,7 +3,7 @@ import requests
 import pytest
 from concurrent.futures import ThreadPoolExecutor
 from config import OLLAMA_BASE_URL
-from agent.memory import Memory
+from agent.memory import Memory, MemoryUnavailableError
 
 def _ollama_available():
     try:
@@ -13,6 +13,23 @@ def _ollama_available():
 
 
 pytestmark = pytest.mark.skipif(not _ollama_available(), reason="Ollama embeddings unavailable")
+
+
+def test_natural_correction_replaces_matching_uses_fact(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.add_user_fact("project Bench97 uses port 7097")
+    assert memory.correct_user_fact("project Bench97 uses port 8097, not 7097") == "project Bench97 uses port 8097"
+    assert [row["content"] for row in memory.list_user_facts()] == ["project Bench97 uses port 8097"]
+
+
+def test_correction_selects_fact_by_previous_value(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.add_user_fact("project Bench97 uses port 7097")
+    memory.add_user_fact("project Bench97 uses region west")
+    memory.correct_user_fact("project Bench97 uses port 8097, not 7097")
+    assert {row["content"] for row in memory.list_user_facts()} == {
+        "project Bench97 uses port 8097", "project Bench97 uses region west",
+    }
 
 
 def test_replayed_chunks_are_idempotent_in_chroma(tmp_path):
@@ -81,6 +98,32 @@ def test_failed_correction_keeps_one_active_value(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         memory.correct_user_fact("the release is now 2.3.4, replacing 1.0")
     assert [(row['id'], row['content']) for row in memory.list_user_facts()] == [(original_id, 'the release is 1.0')]
+
+
+def test_unverified_save_and_correction_are_not_confirmed(tmp_path, monkeypatch):
+    memory = Memory(str(tmp_path / "db"))
+    original_get = memory.knowledge.get
+    monkeypatch.setattr(memory.knowledge, "get", lambda *a, **k: {"ids": [], "documents": []})
+    with pytest.raises(MemoryUnavailableError, match="verified"):
+        memory.add_user_fact("project Other uses port 7000")
+    monkeypatch.setattr(memory.knowledge, "get", original_get)
+    memory.add_user_fact("project Bench uses port 7000")
+    monkeypatch.setattr(memory.knowledge, "update", lambda *a, **k: None)
+    with pytest.raises(MemoryUnavailableError, match="verified"):
+        memory.correct_user_fact("project Bench uses port 8000, not 7000")
+    assert [row["content"] for row in memory.list_user_facts()].count("project Bench uses port 7000") == 1
+
+
+def test_ambiguous_and_contradictory_corrections_preserve_facts(tmp_path):
+    memory = Memory(str(tmp_path / "db"))
+    memory.add_user_fact("project Bench uses port 7000")
+    memory.add_user_fact("project Bench uses port 7001")
+    before = [(row["id"], row["content"]) for row in memory.list_user_facts()]
+    with pytest.raises(ValueError, match="Several"):
+        memory.correct_user_fact("project Bench uses port 8000, not 700")
+    with pytest.raises(ValueError, match="No project fact"):
+        memory.correct_user_fact("project Bench uses port 8000, not 9000")
+    assert [(row["id"], row["content"]) for row in memory.list_user_facts()] == before
 
 
 def test_concurrent_corrections_do_not_create_two_values(tmp_path):

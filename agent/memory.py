@@ -285,6 +285,9 @@ class Memory:
             metadatas=[{"source": "user_memory", "chunk": 0, "content_hash": "",
                         "timestamp": datetime.now().isoformat()}],
         )
+        stored = self.knowledge.get(ids=[entry_id], include=["documents"])
+        if stored["ids"] != [entry_id] or stored["documents"] != [text]:
+            raise MemoryUnavailableError("Project memory could not be verified after saving.")
         return entry_id
 
     def is_document_known(self, content_hash: str) -> bool:
@@ -364,28 +367,45 @@ class Memory:
 
     def correct_user_fact(self, statement: str):
         """Replace one project fact in place, keeping its stable ID."""
+        natural = re.match(
+            r"^(.+?)\s+(uses|utilise)\s+(.+?),\s*(?:not|pas)\s+(.+?)\.?$",
+            statement.strip(), re.IGNORECASE,
+        )
+        if natural:
+            subject, verb, value, replaced = (part.strip() for part in natural.groups())
+            replacement = f"{subject} {verb.lower()} {value}"
+            subject_prefixes = (f"{subject} uses ", f"{subject} utilise ")
+        else:
+            replacement = None
         match = re.match(
             r"^(.+?)\s+(?:is now|is|est maintenant|est désormais|est|vaut)\s+(.+?)"
             r"(?:,\s*(?:replacing|remplaçant)\s+(.+?))?\.?$",
             statement.strip(), re.IGNORECASE,
         )
-        if not match:
+        if not match and not natural:
             raise ValueError("Correction must state a subject and its new value.")
-        subject, value, replaced = (part.strip() if part else "" for part in match.groups())
-        canonical = f"{subject} is {value}"
+        if not natural:
+            subject, value, replaced = (part.strip() if part else "" for part in match.groups())
+            subject_prefixes = (f"{subject} is ", f"{subject} est ")
+        canonical = replacement or f"{subject} is {value}"
         with self._fact_lock:
             existing = self.knowledge.get(where={"source": "user_memory"}, include=["documents", "metadatas"])
             matches = [(entry_id, doc, meta) for entry_id, doc, meta in zip(existing["ids"], existing["documents"], existing["metadatas"])
-                       if doc.casefold().startswith(subject.casefold() + " is ")
-                       or doc.casefold().startswith(subject.casefold() + " est ")]
-            if len(matches) != 1:
-                raise ValueError("Correction requires exactly one existing project fact for this subject.")
+                       if any(doc.casefold().startswith(prefix.casefold()) for prefix in subject_prefixes)]
+            if replaced:
+                matches = [(entry_id, doc, meta) for entry_id, doc, meta in matches
+                           if replaced.casefold() in doc.casefold()]
+            if not matches:
+                raise ValueError("No project fact matches this correction and its previous value.")
+            if len(matches) > 1:
+                raise ValueError("Several project facts match this correction; specify the previous value more precisely.")
             entry_id, old, meta = matches[0]
-            if replaced and replaced.casefold() not in old.casefold():
-                raise ValueError("The stated previous value does not match the stored fact.")
             new_meta = dict(meta)
             new_meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
             self.knowledge.update(ids=[entry_id], documents=[canonical], metadatas=[new_meta])
+            stored = self.knowledge.get(ids=[entry_id], include=["documents"])
+            if stored["ids"] != [entry_id] or stored["documents"] != [canonical]:
+                raise MemoryUnavailableError("Project memory could not be verified after correction.")
             self.revision += 1
         return canonical
 

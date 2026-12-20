@@ -33,6 +33,7 @@ from config import (
 )
 from agent.memory import Memory
 from agent.memory_intent import parse_memory_intent
+import agent.tools as agent_tools
 from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security, available_tool_schemas
 
 # Exponential backoff delays in seconds (3 retries -> 4 total attempts max).
@@ -55,6 +56,60 @@ _EXTERNAL_CONTEXT_RE = re.compile(
     r"\b(?:fichier|file|projet|project|repo|repository|dossier|folder|répertoire|directory|"
     r"chemin|path|enregistre|save|sauvegarde|modifie|modify|edit|read|lis|inspect|cherche|search)\b)", re.I,
 )
+_NAMED_FILE_RE = re.compile(r"(?<![\w.-])(?:[A-Za-z]:[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.(?:py|txt|md|json|yaml|yml|toml|js|ts|tsx|html|css)\b", re.I)
+_FILE_MUTATION_RE = re.compile(r"\b(?:create|write|save|edit|modify|update|replace|delete|remove|add|append|crée|créer|écris|écrire|enregistre|modifie|modifier|remplace|remplacer|supprime|supprimer|ajoute|ajouter)\b", re.I)
+_WEB_ACTION_RE = re.compile(r"\b(?:search the web|search online|internet|web|latest|current version|recherche sur le web|cherche sur internet|dernière version)\b", re.I)
+_LINT_ACTION_RE = re.compile(r"\b(?:lint|static analysis|analyse statique|flake8|pylint)\b", re.I)
+_RUN_ACTION_RE = re.compile(r"\b(?:run the code|execute the code|exécute le code|lance le code)\b", re.I)
+_FILE_ACTION_RE = re.compile(
+r"\b(read|open|inspect|compare|lis|lisez|ouvre|ouvrir|comparer|"
+    r"create|write|save|edit|modify|update|replace|add|append|"
+    r"crée|créer|écris|écrire|enregistre|modifie|modifier|remplace|remplacer|ajoute|ajouter)\b", re.I,
+)
+_READ_ACTIONS = {"read", "open", "inspect", "compare", "lis", "lisez", "ouvre", "ouvrir", "comparer"}
+_EDIT_ACTIONS = {"edit", "modify", "update", "replace", "add", "append", "modifie", "modifier", "remplace", "remplacer", "ajoute", "ajouter"}
+_EXACT_CONTENT_RE = re.compile(r"\b(?:containing exactly|with exactly|contenant exactement)\s+(.+?)(?:\.(?:\s|$)|;|$)", re.I)
+
+
+def _file_action_steps(message: str) -> list[str]:
+    """Describe explicit file actions in user order without guessing missing paths."""
+    actions = list(_FILE_ACTION_RE.finditer(message))
+    steps: list[str] = []
+    for index, action in enumerate(actions):
+        segment = message[action.end():actions[index + 1].start() if index + 1 < len(actions) else None]
+        paths = list(dict.fromkeys(_NAMED_FILE_RE.findall(segment)))
+        verb = action.group().casefold()
+        for path in paths:
+            if verb in _READ_ACTIONS:
+                steps.append(f"Read {path} with read_file.")
+            elif verb in _EDIT_ACTIONS:
+                steps.extend([f"Read {path} with read_file before editing.", f"Write {path} with write_file."])
+            else:
+                exact = _EXACT_CONTENT_RE.search(segment)
+                if exact:
+                    value = exact.group(1).strip().strip('"\'`')
+                    steps.append(f"Write {path} with write_file using exactly this content: {value!r}.")
+                else:
+                    steps.append(f"Write {path} with write_file.")
+    return list(dict.fromkeys(steps))
+
+
+def _tool_schemas_for_request(message: str) -> list[dict]:
+    if _is_self_contained_code_request(message):
+        return []
+    schemas = available_tool_schemas()
+    if not _NAMED_FILE_RE.search(message):
+        return schemas
+    allowed = {"read_file", "list_files", "scan_project_structure", "request_input", "finish_task", "update_plan"}
+    if _FILE_MUTATION_RE.search(message):
+        allowed.add("write_file")
+    if _WEB_ACTION_RE.search(message):
+        allowed.add("search_web")
+    if _LINT_ACTION_RE.search(message):
+        allowed.add("lint_code")
+    if _RUN_ACTION_RE.search(message):
+        allowed.add("run_code")
+    return [schema for schema in schemas if schema["name"] in allowed]
 
 
 def _is_self_contained_code_request(message: str) -> bool:
@@ -163,6 +218,10 @@ class CodingAgent:
         self._pending_approval: tuple[str, str, str] | None = None
         self._retrieved_turn_index: int | None = None
         self._text_streamed_direct = False
+        self._request_schemas = available_tool_schemas()
+        self._request_steps: list[str] = []
+        self._required_reads: set[str] = set()
+        self._completed_reads: set[str] = set()
 
     async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
@@ -207,7 +266,9 @@ class CodingAgent:
         enriched_message = user_message
         if memory_context:
             enriched_message = f"{memory_context}\n\n---\nUser question: {user_message}"
-        elif use_rag and parse_memory_intent(user_message) is None and _RAG_HINT_RE.search(user_message):
+        elif (use_rag and not self.history and parse_memory_intent(user_message) is None
+              and _RAG_HINT_RE.search(user_message)
+              and not _EXTERNAL_CONTEXT_RE.search(user_message)):
             enriched_message = (
                 "Memory search found no matching fact for this request. "
                 "Answer only that the specific information is not available; "
@@ -216,8 +277,16 @@ class CodingAgent:
             )
 
         self._retrieved_turn_index = len(self.history)
+        self._request_steps = _file_action_steps(user_message)
+        self._required_reads = {
+            path for step in self._request_steps
+            if step.startswith("Read ")
+            for path in [agent_tools._safe_path(step.split(" with read_file", 1)[0][5:])]
+            if path is not None
+        }
+        self._completed_reads = set()
         direct_answer = _is_self_contained_code_request(user_message)
-        schemas = [] if direct_answer else available_tool_schemas()
+        schemas = self._request_schemas = _tool_schemas_for_request(user_message)
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
@@ -230,7 +299,7 @@ class CodingAgent:
             self.client,
             on_text_chunk=_buf_cb,
             model=MODEL_SMART,
-            system=self._build_system_prompt() + (
+            system=self._build_system_prompt() + self._request_steps_prompt() + (
                 "\nFor this self-contained code request, answer directly in chat without discussing file access."
                 if direct_answer else ""
             ),
@@ -318,6 +387,12 @@ class CodingAgent:
             return _SYSTEM_PROMPT_BASE
         return _SYSTEM_PROMPT_BASE + f"\n\n## Active task plan\n{plan}"
 
+    def _request_steps_prompt(self) -> str:
+        if not self._request_steps:
+            return ""
+        steps = "\n".join(f"{index}. {step}" for index, step in enumerate(self._request_steps, 1))
+        return f"\n\n## File actions explicitly requested\n{steps}\nComplete these in order and verify each tool result."
+
     def _clear_retrieved_turn(self) -> None:
         index = self._retrieved_turn_index
         if index is not None and index < len(self.history):
@@ -332,14 +407,14 @@ class CodingAgent:
             self.client,
             on_text_chunk=_cont_buf_cb,
             model=MODEL_FAST,
-            system=self._build_system_prompt() + (
+            system=self._build_system_prompt() + self._request_steps_prompt() + (
                 "\nCurrent user request: " + self._last_user_message
                 + "\nContinue this request using the tool results. Complete every requested action "
                 "before returning the final answer. Reading input alone does not complete a request "
                 "to create or modify a file."
             ),
             messages=self.history,
-            tools=available_tool_schemas(),
+            tools=self._request_schemas,
         )
         response = _normalize_response(response)
         self._last_timings_ms["model_continue"] = round(
@@ -374,13 +449,14 @@ class CodingAgent:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
 
             block = tool_use_blocks[0]
+            missing_reads = self._required_reads - self._completed_reads if block.name == "write_file" else set()
             call_key = json.dumps([block.name, block.input], sort_keys=True, ensure_ascii=False, default=str)
             if call_key in failed_calls:
                 return TaskOutcome(
                     response=f"I could not complete the task. The same {block.name} call failed twice with unchanged arguments.",
                     reason="limit_reached", was_streamed=False,
                 )
-            if (block.name in {"write_file", "run_code"} and not AUTO_RUN_DANGEROUS_TOOLS
+            if (block.name in {"write_file", "run_code"} and not missing_reads and not AUTO_RUN_DANGEROUS_TOOLS
                     and security.interactive_confirmation is False):
                 prepared = security.prepare_approval(block.name, self.session_id, **dict(block.input))
                 if prepared.get("success"):
@@ -401,6 +477,8 @@ class CodingAgent:
                     else:
                         self._plan = content
                         result = {"success": True, "stored": len(content)}
+                elif block.name == "write_file" and missing_reads:
+                    result = {"success": False, "error": "Read the requested source files successfully before writing: " + ", ".join(sorted(missing_reads))}
                 else:
                     call = asyncio.to_thread(security.call, block.name, **dict(block.input))
                     if block.name in {"read_file", "list_files", "scan_project_structure", "lint_code", "search_web"}:
@@ -410,6 +488,11 @@ class CodingAgent:
                             result = {"success": False, "error": f"{block.name} exceeded the 15 second tool limit."}
                     else:
                         result = await call
+                    if block.name == "read_file" and result.get("success"):
+                        read_path = agent_tools._safe_path(str(block.input.get("path", "")))
+                        if read_path is not None:
+                            self._completed_reads.add(read_path)
+                            failed_calls.clear()
                     if block.name == "finish_task" and result.get("done"):
                         self._plan = ""
                 if on_tool_result is not None:
@@ -505,6 +588,22 @@ class CodingAgent:
             }
             return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
+        if intent and intent.scope == "project" and intent.action in {"remember", "correct"}:
+            if intent.action == "remember":
+                await asyncio.to_thread(self.memory.add_user_fact, intent.content)
+                reply = f"Saved project memory: {intent.content}"
+            else:
+                corrected = await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
+                reply = f"Updated project memory: {corrected}"
+            self._last_user_message = user_message
+            self._last_ai_response = reply
+            self.history.append({"role": "user", "content": user_message})
+            self.history.append({"role": "assistant", "content": [TextBlock(type="text", text=reply)]})
+            if on_text_chunk:
+                on_text_chunk(reply)
+            self._memory_revision = self.memory.revision
+            return TaskOutcome(response=reply, reason="done", was_streamed=bool(on_text_chunk))
+
         history_before = list(self.history)
         last_user_before, last_response_before = self._last_user_message, self._last_ai_response
         try:
@@ -513,21 +612,32 @@ class CodingAgent:
             if outcome.reason == "done" and outcome.response:
                 self._last_ai_response = outcome.response
                 fact_id = None
+                receipt = None
                 if intent:
                     if intent.action == "remember" and intent.scope == "project":
                         fact_id = await asyncio.to_thread(self.memory.add_user_fact, intent.content)
+                        receipt = f"Saved project memory: {intent.content}"
                     elif intent.action == "correct" and intent.scope == "project":
-                        await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
+                        corrected = await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
+                        receipt = f"Updated project memory: {corrected}"
                     elif intent.action == "correct":
                         await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id)
+                        receipt = "Correction saved for this conversation."
                 # Project facts are already the durable record. Persisting the
                 # same memory request as a conversation would create a second
                 # write and allow partial success if that write fails.
                 if not intent or intent.scope == "session":
                     await self._persist_exchange(user_message, outcome.response, self.session_id, fact_id)
+                if receipt:
+                    outcome = TaskOutcome(response=receipt, reason="done", was_streamed=bool(on_text_chunk))
+                    self._last_ai_response = receipt
+                    self.history[-1]["content"] = [TextBlock(type="text", text=receipt)]
             if intent and on_text_chunk:
-                for chunk in buffered_text:
-                    on_text_chunk(chunk)
+                if outcome.reason == "done" and outcome.response.startswith(("Saved project memory:", "Updated project memory:", "Correction saved for this conversation.")):
+                    on_text_chunk(outcome.response)
+                else:
+                    for chunk in buffered_text:
+                        on_text_chunk(chunk)
             if outcome.reason != "needs_input":
                 self._clear_retrieved_turn()
         except Exception:

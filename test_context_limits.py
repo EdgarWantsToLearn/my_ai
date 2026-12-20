@@ -79,6 +79,63 @@ def test_file_request_keeps_file_tools():
     asyncio.run(check())
 
 
+def test_read_then_remember_is_routed_to_file_tools():
+    import agent.core as core
+
+    async def check():
+        memory = MagicMock()
+        memory.revision = 0
+        memory.search_corrections.return_value = []
+        memory.search_knowledge.return_value = []
+        memory.search_conversations.return_value = []
+        with patch.object(core, "_shared_memory", memory), \
+             patch.object(core, "_call_with_retry", new_callable=AsyncMock) as call:
+            call.return_value = core.ModelResponse(
+                content=[core.TextBlock(type="text", text="Done")], stop_reason="end_turn",
+            )
+            await core.CodingAgent().run_task("Read steps.txt and remember its code for my next question.")
+        kwargs = call.call_args.kwargs
+        assert "read_file" in {schema["name"] for schema in kwargs["tools"]}
+        latest = kwargs["messages"][-1]["content"]
+        assert "Memory search found no matching fact" not in latest
+
+    asyncio.run(check())
+
+
+def test_named_file_requests_offer_relevant_tools():
+    import agent.core as core
+
+    read = {tool["name"] for tool in core._tool_schemas_for_request("Read requirements.txt and explain it")}
+    edit = {tool["name"] for tool in core._tool_schemas_for_request("Read checklist.md and add one step")}
+    assert "read_file" in read and "search_web" not in read and "write_file" not in read
+    assert {"read_file", "write_file"} <= edit
+    assert "search_web" not in edit
+    mixed = {tool["name"] for tool in core._tool_schemas_for_request("Read requirements.txt and search the web for the latest version")}
+    assert {"read_file", "search_web"} <= mixed
+
+
+def test_file_actions_are_split_in_order():
+    import agent.core as core
+
+    assert core._file_action_steps("Read source.txt and companion.txt, then create summary.md") == [
+        "Read source.txt with read_file.",
+        "Read companion.txt with read_file.",
+        "Write summary.md with write_file.",
+    ]
+    assert core._file_action_steps("Modify checklist.md and keep its existing steps") == [
+        "Read checklist.md with read_file before editing.",
+        "Write checklist.md with write_file.",
+    ]
+    assert core._file_action_steps("Read source.txt, then create output.txt containing exactly RESULT-42. Verify it.") == [
+        "Read source.txt with read_file.",
+        "Write output.txt with write_file using exactly this content: 'RESULT-42'.",
+    ]
+    assert core._file_action_steps("Read docs/source.txt, then create notes/output.md") == [
+        "Read docs/source.txt with read_file.",
+        "Write notes/output.md with write_file.",
+    ]
+
+
 def test_oversized_correction_is_bounded():
     correction = "correction " * 2000
     kept = asyncio.run(_prune_context([correction], [], [], max_tokens=550))

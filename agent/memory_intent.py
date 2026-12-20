@@ -33,6 +33,6 @@ def parse_memory_intent(message: str) -> MemoryIntent | None:
         return None
     if re.match(r"^(?:this|the|ce|le|la|un|une)\s+(?:file|fichier)\b", content, re.I):
         return None
-    if correction and not re.search(r"\b(?:is now|is|est maintenant|est désormais|est|vaut)\b", content, re.I):
+    if correction and not re.search(r"\b(?:is now|is|uses|utilise|est maintenant|est désormais|est|vaut)\b", content, re.I):
         return None
     return MemoryIntent("correct" if correction else "remember", content, "session" if private else "project")
