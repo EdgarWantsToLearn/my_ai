@@ -13,7 +13,7 @@ export function StatusPill({
 }) {
   if (wsStatus === 'connecting') {
     return (
-      <div className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-muted bg-white/4 border border-white/8">
+      <div className="app-status">
         <Loader2 size={10} className="animate-spin" />
         {telemetry?.reconnectAttempts ? 'Reconnecting...' : 'Connecting...'}
       </div>
@@ -22,7 +22,7 @@ export function StatusPill({
 
   if (wsStatus === 'disconnected') {
     return (
-      <div className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-red-400 bg-red-500/8 border border-red-500/20">
+      <div className="app-status">
         <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
         Disconnected
       </div>
@@ -35,7 +35,7 @@ export function StatusPill({
     : undefined
 
   const labels: Record<AgentStatus, string> = {
-    idle: 'Ready',
+    idle: 'Connected',
     thinking: 'Thinking...',
     streaming: 'Responding...',
     needs_input: 'Awaiting input',
@@ -44,11 +44,7 @@ export function StatusPill({
   return (
     <div
       title={connectHint}
-      className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs transition-all duration-500 ${
-      active
-        ? 'bg-primary/12 border border-primary/30 text-primary'
-        : 'bg-emerald-500/8 border border-emerald-500/20 text-emerald-300'
-    }`}
+      className="app-status"
     >
       <motion.span
         className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${active ? 'bg-primary' : 'bg-emerald-500'}`}

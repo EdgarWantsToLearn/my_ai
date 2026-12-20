@@ -11,8 +11,8 @@ export function MemoryPanel({ facts, error, onRefresh, onEdit, onForget, onClose
 }) {
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
-  return <section aria-label="Project memory" className="absolute right-3 top-14 z-30 w-[min(420px,calc(100vw-24px))] max-h-[70vh] overflow-auto rounded-xl border border-white/10 bg-surface p-4 shadow-xl">
-    <div className="flex items-center justify-between gap-2 mb-3">
+  return <section aria-label="Project memory" className="absolute right-3 top-14 z-30 w-[min(420px,calc(100vw-24px))] max-h-[70vh] overflow-auto [overflow-wrap:anywhere] rounded-xl border border-white/10 bg-surface p-4 shadow-xl">
+    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
       <h2 className="font-medium text-foreground">Project memory</h2>
       <div className="flex gap-1 text-sm"><button className="min-h-11 px-2 rounded-lg hover:bg-white/10" onClick={onRefresh}>Refresh</button><button className="min-h-11 px-2 rounded-lg hover:bg-white/10" onClick={onClose}>Close</button></div>
     </div>
