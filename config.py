@@ -28,7 +28,7 @@ AI_NAME = os.getenv("AI_NAME", "Gnosis")
 # MODEL_SMART : used for the initial chat() call — planning, first response, deep reasoning.
 # MODEL_FAST  : used for _continue() calls between tool executions — mostly result parsing,
 #               not complex reasoning, so a faster/cheaper model is sufficient.
-# MODEL       : backward-compatible alias (used by _build_docx.py and any external callers).
+# MODEL       : backward-compatible alias for external callers.
 MODEL_SMART = os.getenv("MODEL_SMART", OLLAMA_MODEL_SMART).strip()
 MODEL_FAST = os.getenv("MODEL_FAST", OLLAMA_MODEL_FAST).strip()
 MODEL       = MODEL_SMART

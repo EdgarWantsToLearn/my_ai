@@ -12,7 +12,7 @@ Coverage
 4. request_input() pauses the loop; continue_with() resumes it.
 5. The circuit breaker fires after MAX_AUTONOMOUS_STEPS consecutive tool calls.
 
-Usage: python -m pytest test_main.py -v
+Usage: python -m pytest tests/test_main.py -v
        python -m unittest test_main -v
 """
 

@@ -5,7 +5,7 @@ from config import SERVER_HOST, SERVER_PORT, SERVER_RELOAD
 
 
 def test_backend_launch_uses_embedded_storage_and_configured_server():
-    root = Path(__file__).parent
+    root = Path(__file__).resolve().parents[1]
     launcher = (root / "start-supervised.ps1").read_text(encoding="utf-8")
     assert "python server.py" in launcher
     assert "docker run" not in launcher
@@ -16,9 +16,9 @@ def test_backend_launch_uses_embedded_storage_and_configured_server():
 
 
 def test_proxy_and_smoke_clients_use_backend_port():
-    root = Path(__file__).parent
+    root = Path(__file__).resolve().parents[1]
     proxy = (root / "deploy/reverse-proxy/nginx.conf").read_text(encoding="utf-8")
     assert "http://127.0.0.1:8001/health" in proxy
     assert "http://127.0.0.1:8001/ws" in proxy
     for name in ("test_ws.py", "test_ws2.py"):
-        assert "ws://localhost:8001/ws" in (root / name).read_text(encoding="utf-8")
+        assert "ws://localhost:8001/ws" in (root / "tests" / name).read_text(encoding="utf-8")

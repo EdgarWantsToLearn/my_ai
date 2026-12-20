@@ -1,13 +1,13 @@
 # Backend verification
 
-Run the fast and Chroma tests without a model service:
+Run commands from the repository root. Install the backend dependencies first.
 
 ```powershell
 python -m pip install -r requirements.txt -c constraints-tested.txt
 ```
 
 ```powershell
-python -m pytest -q -ra --ignore=test_ws.py --ignore=test_ws2.py
+python -m pytest -q -ra -m "not (ollama or optional)"
 ```
 
 For the local integration gate, start Ollama and install the configured chat
@@ -21,8 +21,11 @@ This command fails if Ollama or either required model is missing. It warms both
 models, sends a WebSocket message through the backend against an isolated Chroma
 database, checks the reply, reports the active model's GPU residency, and runs
 the Ollama dependent embedding and memory tests.
-Run it on a machine with Ollama; the GitHub hosted backend job runs the fast
-suite and reports why service dependent tests were skipped.
+Run it on a machine with Ollama and at least 95% GPU residency. GitHub Actions
+runs fast, offline Chroma and optional groups on Windows and Linux. For the
+optional group install `llama-index-core==0.14.26` in a separate environment.
+Run `python -m pytest -q -ra` for the whole suite. The manual clients
+`tests/test_ws.py` and `tests/test_ws2.py` are excluded by pytest.ini.
 
 Stop the backend before restoring a database. On Windows, an open Chroma client
 can keep files locked and prevent the directory switch. The restore command

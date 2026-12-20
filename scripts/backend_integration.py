@@ -93,7 +93,7 @@ def main() -> None:
     print("MODEL", model["name"], "GPU_BYTES", model.get("size_vram", 0), "TOTAL_BYTES", model["size"])
 
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-ra", "-m", "ollama",
-                    "--ignore=test_ws.py", "--ignore=test_ws2.py", "--junitxml=" + str(Path.cwd() / "ollama-results.xml")],
+                    "--junitxml=" + str(Path.cwd() / "ollama-results.xml")],
                    cwd=Path(__file__).resolve().parents[1], check=True, timeout=600)
     from scripts.backend_ci import require_complete
     require_complete("ollama-results.xml")

@@ -3,7 +3,7 @@ Manual websocket smoke test.
 
 This file is intentionally not collected by pytest. Run it directly:
 
-    python test_ws.py
+    python tests/test_ws.py
 """
 
 import asyncio

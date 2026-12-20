@@ -15,6 +15,6 @@ if __name__ == "__main__":
     groups = {"fast": "not (chroma or optional or ollama)", "chroma": "chroma", "optional": "optional"}
     group = os.environ["GROUP"]
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-ra", "-m", groups[group],
-                    "--junitxml=backend-results.xml", "--ignore=test_ws.py", "--ignore=test_ws2.py"], check=True)
+                    "--junitxml=backend-results.xml"], check=True)
     if group != "fast":
         require_complete("backend-results.xml")

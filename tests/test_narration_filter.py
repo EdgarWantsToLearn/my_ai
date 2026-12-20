@@ -11,7 +11,7 @@ These tests verify that:
    bug: _continue had no buffer-and-discard protection).
 
 Usage:
-    python -m pytest test_narration_filter.py -v
+    python -m pytest tests/test_narration_filter.py -v
     python -m unittest test_narration_filter -v
 """
 
