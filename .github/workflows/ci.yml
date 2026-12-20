@@ -25,6 +25,14 @@ jobs:
       - run: python -m pip install -r requirements.txt -c constraints-tested.txt
       - if: matrix.group == 'optional'
         run: python -m pip install llama-index-core==0.14.26 -c constraints-tested.txt
+      - name: Prepare private NLTK data for LlamaIndex
+        if: matrix.group == 'optional' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          NLTK_DATA="$(mktemp -d "$HOME/gnosis-nltk.XXXXXXXX")"
+          export NLTK_DATA
+          echo "NLTK_DATA=$NLTK_DATA" >> "$GITHUB_ENV"
+          python -m nltk.downloader -e -d "$NLTK_DATA" stopwords punkt_tab
       - run: python -m pip check
       - if: matrix.group == 'fast'
         run: python -m flake8 --select F821,F811 agent/core.py agent/ollama_client.py agent/tool_policy.py agent/task_execution.py server.py scripts/backend_integration.py
