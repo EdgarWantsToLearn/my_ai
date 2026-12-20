@@ -1,5 +1,6 @@
 # API key — NEVER commit this
 .env
+/.claude/
 
 # Database — large binary files, regenerated from your documents
 data/chroma_db/
