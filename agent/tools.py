@@ -330,7 +330,28 @@ def run_code(code: str, language: str = "python") -> dict:
         return {"success": False, "output": str(e)}
 
 
-def read_file(path: str) -> dict:
+def _slice(safe, start, end, search):
+    with open(safe, "rb") as stream:
+        raw = stream.read(2097153)
+    if len(raw) > 2097152:
+        raise ValueError("File exceeds 2 MiB scan limit.")
+    lines = raw.decode("utf-8").splitlines(True)
+    hits = [i+1 for i, line in enumerate(lines) if search and search in line]
+    if search and not hits:
+        raise ValueError("No matching line.")
+    start = hits[0] if hits else int(start or 1)
+    end = int(end or min(len(lines), start + 39))
+    if not 1 <= start <= end <= len(lines) or end-start >= 200:
+        raise ValueError("Invalid line range (maximum 200 lines).")
+    excerpt = "".join(lines[start-1:end])
+    if len(excerpt.encode()) > _MAX_READ_BYTES:
+        raise ValueError("Choose a shorter range.")
+    return lines, {"success": True, "content": excerpt, "start": start, "end": end,
+                   "version": hashlib.sha256(raw).hexdigest(), "matches": hits[:20],
+                   "instruction": "write_file replaces ONLY these lines. Send the complete replacement range."}
+
+
+def read_file(path: str, start="", end="", search="") -> dict:
     """
     Read a local file and return its content (sandboxed to PROJECT_ROOT).
     """
@@ -344,6 +365,8 @@ def read_file(path: str) -> dict:
             ),
         }
     try:
+        if start or end or search:
+            return _slice(safe, start, end, search)[1]
         if os.path.getsize(safe) > _MAX_READ_BYTES:
             return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
         with open(safe, "r", encoding="utf-8") as f:
@@ -392,6 +415,14 @@ def _compute_diff(path: str, new_content: str, max_lines: int = 60) -> str:
     return "".join(diff_lines)
 
 
+def _version(path):
+    try:
+        with open(path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+    except FileNotFoundError:
+        return None
+
+
 def write_file(path: str, content: str) -> dict:
     """
     Write content to a file inside PROJECT_ROOT (sandboxed).
@@ -426,6 +457,9 @@ def write_file(path: str, content: str) -> dict:
     temp_paths: list[str] = []
     try:
         with lock:
+            grant = getattr(_approval_context, "grant", None)
+            if grant and grant["version"] != (safe, _version(safe)):
+                return {"success": False, "error": "File changed. Read again and request new approval."}
             os.makedirs(os.path.dirname(safe), exist_ok=True)
 
             if os.path.isfile(safe):
@@ -452,6 +486,8 @@ def write_file(path: str, content: str) -> dict:
                 with grant["commit_lock"]:
                     if grant["cancelled"].is_set() or time.monotonic() > grant["expires"]:
                         return {"success": False, "error": "Tool approval expired or was cancelled before commit."}
+                    if grant["version"] != (safe, _version(safe)):
+                        return {"success": False, "error": "File changed during write."}
                     os.replace(temp_paths[-1], safe)
             else:
                 os.replace(temp_paths[-1], safe)
@@ -818,30 +854,15 @@ def search_web(query: str) -> dict:
     url      = data.get("AbstractURL", "").strip()
     answer   = data.get("Answer", "").strip()
 
-    if abstract:
-        attribution = f"{source} — {url}" if source and url else (url or source)
-        return {"success": True, "answer": abstract, "source": attribution}
-
-    if answer:
-        return {"success": True, "answer": answer, "source": ""}
-
-    # Fall back to the first related-topic snippet (skip section-header dicts).
-    topics = [
-        t.get("Text", "").strip()
-        for t in data.get("RelatedTopics", [])
-        if isinstance(t, dict) and t.get("Text")
-    ]
-    if topics:
-        return {"success": True, "answer": topics[0], "source": ""}
-
-    return {
-        "success": True,
-        "answer":  f"No instant answer found for '{query}'. Try a more specific query.",
-        "source":  "",
-    }
-
-
-# ── SecurityManager ────────────────────────────────────────────────────────────
+    if (abstract or answer) and url.startswith(("https://", "http://")):
+        return {"success": True, "status": "sourced", "answer": abstract or answer,
+                "source": url, "publisher": source}
+    for topic in data.get("RelatedTopics", []):
+        if isinstance(topic, dict) and topic.get("Text") and str(topic.get("FirstURL")).startswith(("https://", "http://")):
+            return {"success": True, "status": "related", "answer": topic["Text"],
+                    "source": topic["FirstURL"]}
+    return {"success": False, "status": "no_evidence", "source": "",
+            "error": "No sourced answer available. Do not infer a result."}
 
 class SecurityManager:
     """
@@ -958,8 +979,30 @@ class SecurityManager:
             detail = f"Language: {kwargs.get('language', 'python')}\nCode:\n{code}"
         else:
             detail = repr(kwargs)
+        version = None
+        if tool_name == "write_file":
+            safe = _safe_path(kwargs["path"])
+            version = (safe, _version(safe))
+            section = kwargs.pop("_section", None)
+            if section:
+                lines, current = _slice(safe, section["start"], section["end"], "")
+                if current["version"] != section["version"]:
+                    return {"success": False, "error": "Source changed since reading."}
+                old = current["content"]
+                newline = "\r\n" if "\r\n" in old else "\n"
+                new = content.replace("\r\n", "\n").replace("\n", newline)
+                if old.endswith("\n") and not new.endswith("\n"):
+                    new += newline
+                diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
+                detail = f"Path: {kwargs['path']} lines {current['start']}-{current['end']}\n{diff}"
+                if len(detail.encode()) > _MAX_READ_BYTES:
+                    return {"success": False, "error": "Diff exceeds limit."}
+                lines[current["start"]-1:current["end"]] = [new]
+                kwargs["content"] = "".join(lines)
+            if "_original" in kwargs and read_file(safe).get("content") != kwargs.pop("_original"):
+                return {"success": False, "error": "File changed since reading."}
         ticket = uuid.uuid4().hex
-        grant = {"session": session_id, "tool": tool_name, "args": deepcopy(kwargs),
+        grant = {"session": session_id, "tool": tool_name, "args": deepcopy(kwargs), "version": version,
                  "expires": time.monotonic() + 120.0, "cancelled": threading.Event(),
                  "commit_lock": threading.Lock(), "state": "pending"}
         with self._approval_lock:
@@ -1158,7 +1201,7 @@ TOOL_SCHEMAS: list[dict] = [
     },
     {
         "name": "read_file",
-        "description": "Read the full text of a file, sandboxed to the project root.",
+        "description": "Read file. For a range provide start and end line numbers as strings (inclusive). search finds literal text and returns a window.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -1166,6 +1209,9 @@ TOOL_SCHEMAS: list[dict] = [
                     "type": "string",
                     "description": "File path relative to or inside the project root.",
                 },
+                "start": {"type": "string"},
+                "end": {"type": "string"},
+                "search": {"type": "string"},
             },
             "required": ["path"],
         },

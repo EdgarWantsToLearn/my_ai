@@ -1,6 +1,7 @@
 """Local integration gate: requires running Ollama with both configured models."""
 
 import sys
+import time
 import tempfile
 import subprocess
 from pathlib import Path
@@ -22,6 +23,10 @@ def check_backend(temp: str) -> None:
     headers = {"origin": server.CORS_ALLOWED_ORIGINS[0], "x-agent-token": server.WS_SHARED_TOKEN}
     with TestClient(server.app) as client:
         ready = client.get("/ready")
+        until = time.monotonic() + 60
+        while ready.status_code == 503 and time.monotonic() < until:
+            time.sleep(.5)
+            ready = client.get("/ready")
         assert ready.status_code == 200, ready.json()
         print("READY", ready.json()["status"], flush=True)
         with client.websocket_connect("/ws", headers=headers) as ws:

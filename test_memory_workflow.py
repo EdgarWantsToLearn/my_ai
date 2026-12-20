@@ -119,7 +119,7 @@ def test_ambiguous_and_contradictory_corrections_preserve_facts(tmp_path):
     memory.add_user_fact("project Bench uses port 7000")
     memory.add_user_fact("project Bench uses port 7001")
     before = [(row["id"], row["content"]) for row in memory.list_user_facts()]
-    with pytest.raises(ValueError, match="Several"):
+    with pytest.raises(ValueError, match="No project fact"):
         memory.correct_user_fact("project Bench uses port 8000, not 700")
     with pytest.raises(ValueError, match="No project fact"):
         memory.correct_user_fact("project Bench uses port 8000, not 9000")

@@ -92,76 +92,18 @@ def handle_learn(arg: str, memory: Memory):
 
 
 def handle_forget(keyword: str, memory: Memory):
-    """
-    /forget <keyword>
-    Search corrections + knowledge collections for keyword, confirm, then delete.
-    """
-    if not keyword:
-        console.print("[yellow]Usage: /forget <keyword>[/yellow]")
+    """Select a shared project fact by ID, never delete neighboring records."""
+    facts = memory.list_user_facts()
+    matches = [f for f in facts if keyword == f["id"] or keyword.casefold() in f["content"].casefold()]
+    for fact in matches:
+        console.print(f'{fact["id"]}  {fact["content"]}', markup=False)
+    if not matches:
+        console.print("No matching project fact.")
         return
-
-    keyword = keyword.strip()
-    to_delete: dict[str, list[str]] = {"knowledge": [], "corrections": []}
-
-    # ── Search knowledge ──────────────────────────────────────────────────────
-    k_count = memory.knowledge.count()
-    if k_count > 0:
-        k_results = memory.knowledge.query(
-            query_texts=[keyword],
-            n_results=min(_FORGET_SHOW, k_count),
-            include=["documents"],
-        )
-        k_ids  = k_results["ids"][0]   if k_results["ids"]   else []
-        k_docs = k_results["documents"][0] if k_results["documents"] else []
-        if k_ids:
-            console.print(f"\n[bold]Knowledge matches for '[cyan]{keyword}[/cyan]':[/bold]")
-            for i, (doc_id, doc) in enumerate(zip(k_ids, k_docs), 1):
-                preview = doc[:120].replace("\n", " ")
-                console.print(f"  [{i}] [dim]{preview}…[/dim]")
-            to_delete["knowledge"] = k_ids
-
-    # ── Search corrections ────────────────────────────────────────────────────
-    c_count = memory.corrections.count()
-    if c_count > 0:
-        c_results = memory.corrections.query(
-            query_texts=[keyword],
-            n_results=min(_FORGET_SHOW, c_count),
-            include=["documents"],
-        )
-        c_ids  = c_results["ids"][0]   if c_results["ids"]   else []
-        c_docs = c_results["documents"][0] if c_results["documents"] else []
-        if c_ids:
-            console.print(f"\n[bold]Correction matches for '[cyan]{keyword}[/cyan]':[/bold]")
-            for i, (doc_id, doc) in enumerate(zip(c_ids, c_docs), 1):
-                preview = doc[:120].replace("\n", " ")
-                console.print(f"  [{i}] [dim]{preview}…[/dim]")
-            to_delete["corrections"] = c_ids
-
-    total = len(to_delete["knowledge"]) + len(to_delete["corrections"])
-    if total == 0:
-        console.print(f"[dim]No entries found matching '{keyword}'.[/dim]")
-        return
-
-    console.print(f"\n[yellow]{total} entries found.[/yellow]")
-    try:
-        answer = Prompt.ask(
-            "[bold red]Delete all shown entries?[/bold red] [y/N]",
-            default="n",
-        ).strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        console.print("\n[dim]Cancelled.[/dim]")
-        return
-
-    if answer not in ("y", "yes"):
-        console.print("[dim]Cancelled — nothing deleted.[/dim]")
-        return
-
-    if to_delete["knowledge"]:
-        memory.knowledge.delete(ids=to_delete["knowledge"])
-    if to_delete["corrections"]:
-        memory.corrections.delete(ids=to_delete["corrections"])
-
-    console.print(f"[green]Deleted {total} entries matching '{keyword}'.[/green]")
+    selected = Prompt.ask("Project fact ID to delete (Enter cancels)", default="")
+    if selected and any(f["id"] == selected for f in matches):
+        if memory.forget_user_fact(selected):
+            console.print("Project fact deleted.")
 
 
 def _stream_chunk(chunk: str) -> None:
@@ -331,7 +273,8 @@ async def main():
             else:
                 # "done" or "limit_reached" — task complete.
                 console.print(f"[dim]({agent.get_history_length()} exchanges this session)[/dim]")
-                await ask_feedback(agent)
+                if agent._feedback_turn:
+                    await ask_feedback(agent)
                 # is_continuation=False, pending_input=None → asks for next task
 
         except (KeyboardInterrupt, asyncio.CancelledError):

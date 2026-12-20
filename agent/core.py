@@ -1,5 +1,8 @@
 import asyncio
+import ast
+import os
 import json
+from agent.runtime import mark, generate, remaining
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -31,7 +34,7 @@ from config import (
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_FAST,
 )
-from agent.memory import Memory
+from agent.memory import Memory, PublicInputError
 from agent.memory_intent import parse_memory_intent
 import agent.tools as agent_tools
 from agent.tools import TOOL_SCHEMAS, get_current_plan, load_plan, reset_plan, security, available_tool_schemas
@@ -71,15 +74,59 @@ _EDIT_ACTIONS = {"edit", "modify", "update", "replace", "add", "append", "modifi
 _EXACT_CONTENT_RE = re.compile(r"\b(?:containing exactly|with exactly|contenant exactement)\s+(.+?)(?:\.(?:\s|$)|;|$)", re.I)
 
 
-def _file_action_steps(message: str) -> list[str]:
+class PathChoice(Exception):
+    pass
+
+
+def _paths(segment, existing):
+    segment = segment.replace("\\", "/")
+    pattern = r"""["«\x60]([^"»\x60\n]+\.\w+)["»\x60]|(?:[A-Za-z]:/)?[\w./-]+\.[a-zA-Z]\w*\b"""
+    for match in re.finditer(pattern, segment):
+        name = match[1] or match[0]
+        if not match[1]:
+            prefix = segment[:match.start()].strip().split()
+            for n in range(min(6, len(prefix)), 0, -1):
+                candidate = " ".join(prefix[-n:] + [name])
+                if os.path.isfile(agent_tools._safe_path(candidate) or ""):
+                    name = candidate
+                    break
+        safe = agent_tools._safe_path(name)
+        if existing and safe and "/" not in name and not os.path.exists(safe):
+            choices = []
+            for index, (base, dirs, files) in enumerate(os.walk(agent_tools.PROJECT_ROOT)):
+                if index >= 500:
+                    raise PublicInputError("Please specify the relative path.")
+                dirs[:] = [d for d in dirs if d not in agent_tools._IGNORE_DIRS and
+                           d != "node_modules" and agent_tools._safe_path(os.path.join(base, d))]
+                for f in files:
+                    if f.casefold() == name.casefold() and agent_tools._safe_path(os.path.join(base, f)):
+                        choices.append(os.path.relpath(os.path.join(base, f), agent_tools.PROJECT_ROOT).replace("\\", "/"))
+            if len(choices) > 1:
+                raise PathChoice(name, choices)
+            if choices:
+                name = choices[0]
+        yield name
+
+
+def _file_action_steps(message: str, writes=None, reads=None) -> list[str]:
     """Describe explicit file actions in user order without guessing missing paths."""
+    message = re.sub(r"^corrige\b", "modifie", message, flags=re.I)
+    destination = re.fullmatch(r"enregistre\s+(.+?)\s+dans\s+(\S+)", message, re.I)
+    if destination:
+        value, path = destination.groups()
+        message = f"write {path} containing exactly {value}"
     actions = list(_FILE_ACTION_RE.finditer(message))
     steps: list[str] = []
     for index, action in enumerate(actions):
         segment = message[action.end():actions[index + 1].start() if index + 1 < len(actions) else None]
-        paths = list(dict.fromkeys(_NAMED_FILE_RE.findall(segment)))
         verb = action.group().casefold()
+        paths = list(dict.fromkeys(_paths(segment, verb in _READ_ACTIONS | _EDIT_ACTIONS)))
         for path in paths:
+            if reads is not None and verb in _READ_ACTIONS | _EDIT_ACTIONS:
+                reads.add(agent_tools._safe_path(path))
+            if writes is not None and verb not in _READ_ACTIONS:
+                exact = _EXACT_CONTENT_RE.search(segment)
+                writes[agent_tools._safe_path(path)] = exact.group(1).strip().strip("\"'`") if exact else None
             if verb in _READ_ACTIONS:
                 steps.append(f"Read {path} with read_file.")
             elif verb in _EDIT_ACTIONS:
@@ -95,13 +142,13 @@ def _file_action_steps(message: str) -> list[str]:
 
 
 def _tool_schemas_for_request(message: str) -> list[dict]:
-    if _is_self_contained_code_request(message):
+    if _is_self_contained_code_request(message) or re.search(r"\b(?:example|exemple)\b.*\bjson\b", message, re.I):
         return []
     schemas = available_tool_schemas()
-    if not _NAMED_FILE_RE.search(message):
+    if not _NAMED_FILE_RE.search(message) and not re.search(r"\w+\.[a-zA-Z]\w*\b", message):
         return schemas
     allowed = {"read_file", "list_files", "scan_project_structure", "request_input", "finish_task", "update_plan"}
-    if _FILE_MUTATION_RE.search(message):
+    if _FILE_MUTATION_RE.search(message) or re.match(r"corrige\b", message, re.I):
         allowed.add("write_file")
     if _WEB_ACTION_RE.search(message):
         allowed.add("search_web")
@@ -144,6 +191,25 @@ class TaskOutcome:
     reason: str
     question: str = field(default="")
     was_streamed: bool = field(default=False)
+    code_checks: list = field(default_factory=list)
+
+
+def check_python(text):
+    """Compile without executing. Report each Python block independently."""
+    reports = []
+    for source in re.findall(r"```(?:python|py)\s*\n(.*?)```", text, re.S | re.I):
+        report = {"syntax": "invalid", "signatures": [], "execution": "not_evaluated",
+                  "correctness": "not_evaluated"}
+        try:
+            module = ast.parse(source)
+            compile(module, "<generated>", "exec")
+            report["signatures"] = [f"{node.name}({ast.unparse(node.args)})"
+                                    for node in module.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            report["syntax"] = "valid"
+        except (ValueError, SyntaxError, RecursionError) as exc:
+            report["line"] = getattr(exc, "lineno", None)
+        reports.append(report)
+    return reports
 
 
 _http_client: httpx.AsyncClient | None = None
@@ -208,6 +274,8 @@ class CodingAgent:
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
         self._plan = ""
+        self._source_refs = {}
+        self._feedback_turn = None
         self._last_user_message = ""
         self._last_ai_response = ""
         self._pending_tool_outputs: list[dict] = []
@@ -219,6 +287,7 @@ class CodingAgent:
         self._retrieved_turn_index: int | None = None
         self._text_streamed_direct = False
         self._request_schemas = available_tool_schemas()
+        self._choice = None
         self._request_steps: list[str] = []
         self._required_reads: set[str] = set()
         self._completed_reads: set[str] = set()
@@ -226,15 +295,25 @@ class CodingAgent:
     async def chat(self, user_message: str, use_rag: bool = True) -> ModelResponse:
         t0 = asyncio.get_running_loop().time()
 
+        schemas = self._request_schemas = _tool_schemas_for_request(user_message)
         retrieve_ms = 0.0
         prune_ms = 0.0
         memory_context = ""
+        self._source_refs = {}
         if use_rag:
             t_retrieve0 = asyncio.get_running_loop().time()
+            async def retrieve(name, search, count):
+                started = asyncio.get_running_loop().time()
+                try:
+                    return await asyncio.to_thread(search, user_message, n=count, session_id=self.session_id)
+                finally:
+                    duration = (asyncio.get_running_loop().time() - started) * 1000
+                    mark("retrieval", source=name, duration_ms=round(duration, 2))
+
             corrections, knowledge_chunks, past_exchanges = await asyncio.gather(
-                asyncio.to_thread(self.memory.search_corrections, user_message, n=2, session_id=self.session_id),
-                asyncio.to_thread(self.memory.search_knowledge, user_message, n=3, session_id=self.session_id),
-                asyncio.to_thread(self.memory.search_conversations, user_message, n=_FETCH_PAST, session_id=self.session_id),
+                retrieve("corrections", self.memory.search_corrections, 2),
+                retrieve("knowledge", self.memory.search_knowledge, 3),
+                retrieve("history", self.memory.search_conversations, _FETCH_PAST),
             )
             retrieve_ms = (asyncio.get_running_loop().time() - t_retrieve0) * 1000.0
 
@@ -245,7 +324,7 @@ class CodingAgent:
                 + [{"role": "user", "content": user_message}], ensure_ascii=False,
             ))
             tool_tokens = _count_tokens_tiktoken(json.dumps(
-                _to_ollama_tools(available_tool_schemas()), ensure_ascii=False,
+                _to_ollama_tools(schemas), ensure_ascii=False,
             ))
             memory_budget = max(0, min(
                 _TOTAL_BUDGET - _SYSTEM_RESERVE,
@@ -262,6 +341,8 @@ class CodingAgent:
             )
             prune_ms = (asyncio.get_running_loop().time() - t_prune0) * 1000.0
 
+            self._source_refs = {k: v for doc in corrections + knowledge_chunks + past_exchanges
+                                 for k, v in getattr(doc, "refs", {}).items()}
             memory_context = _build_memory_context(corrections, knowledge_chunks, past_exchanges)
         enriched_message = user_message
         if memory_context:
@@ -277,16 +358,15 @@ class CodingAgent:
             )
 
         self._retrieved_turn_index = len(self.history)
-        self._request_steps = _file_action_steps(user_message)
-        self._required_reads = {
-            path for step in self._request_steps
-            if step.startswith("Read ")
-            for path in [agent_tools._safe_path(step.split(" with read_file", 1)[0][5:])]
-            if path is not None
-        }
+        self._writes = {}
+        self._verified = set()
+        self._originals = {}
+        self._sections = {}
+        self._required_reads = set()
+        self._request_steps = await asyncio.to_thread(_file_action_steps, user_message, self._writes, self._required_reads)
+        self._required_reads.discard(None)
         self._completed_reads = set()
         direct_answer = _is_self_contained_code_request(user_message)
-        schemas = self._request_schemas = _tool_schemas_for_request(user_message)
         self.history.append({"role": "user", "content": enriched_message})
 
         t_model0 = asyncio.get_running_loop().time()
@@ -295,6 +375,7 @@ class CodingAgent:
             self._text_streamed_direct = True
             self._on_text_chunk(chunk)
         _buf_cb = (publish_direct if direct_answer else (lambda chunk: None)) if self._on_text_chunk else None
+        self._last_timings_ms["generation_calls"] = 1
         response = await _call_with_retry(
             self.client,
             on_text_chunk=_buf_cb,
@@ -306,7 +387,8 @@ class CodingAgent:
             messages=self.history,
             tools=schemas,
         )
-        response = _normalize_response(response)
+        if self._request_schemas:
+            response = _normalize_response(response)
         model_ms = (asyncio.get_running_loop().time() - t_model0) * 1000.0
 
         text_content = _strip_tool_narration(_extract_text(response))
@@ -315,6 +397,7 @@ class CodingAgent:
 
         self.history.append({"role": "assistant", "content": response.content})
         self._last_timings_ms = {
+            "generation_calls": 1,
             "retrieve": round(retrieve_ms, 1),
             "prune": round(prune_ms, 1),
             "model_first": round(model_ms, 1),
@@ -324,22 +407,24 @@ class CodingAgent:
         self._last_timings_ms.update(getattr(self.client, "last_request_metrics", {}))
         return response
 
+    def _feedback_target(self):
+        if not self._feedback_turn or self._memory_revision != self.memory.revision:
+            raise PublicInputError("No current completed exchange to correct.")
+        return self._feedback_turn
+
     async def learn_correction(self, correct_answer: str):
+        self._feedback_target()
         await asyncio.to_thread(
             self.memory.save_correction,
             question=self._last_user_message,
             wrong_answer=self._last_ai_response,
             correct_answer=correct_answer,
             session_id=self.session_id,
+            refs=self._source_refs,
         )
 
     async def learn_positive(self):
-        await asyncio.to_thread(
-            self.memory.save_positive_feedback,
-            question=self._last_user_message,
-            good_answer=self._last_ai_response,
-        )
-        await asyncio.to_thread(self.memory.boost_last_exchange)
+        await asyncio.to_thread(self.memory.rate_exchange, self._feedback_target(), self.session_id)
 
     def reset(self):
         if self._pending_approval is not None:
@@ -349,6 +434,17 @@ class CodingAgent:
         self._retrieved_turn_index = None
         self.session_id = str(uuid.uuid4())
         self._memory_revision = self.memory.revision
+        self._feedback_turn = None
+        self._source_refs = {}
+        self._last_user_message = self._last_ai_response = ""
+        self._pending_tool_outputs = []
+        self._choice = None
+        self._request_steps = []
+        self._request_schemas = []
+        self._required_reads, self._completed_reads = set(), set()
+        self._writes, self._verified, self._originals = {}, set(), {}
+        self._on_text_chunk = None
+        self._autonomous_steps = 0
         self._last_timings_ms = {}
         self._text_streamed_direct = False
         self._plan = ""
@@ -372,9 +468,11 @@ class CodingAgent:
         started = asyncio.get_running_loop().time()
         try:
             if fact_id:
-                await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id, fact_id)
+                self._feedback_turn = await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id, fact_id)
             else:
-                await asyncio.to_thread(self.memory.save_exchange, user_message, ai_message, session_id)
+                self._feedback_turn = await asyncio.to_thread(
+                    self.memory.save_exchange, user_message, ai_message, session_id,
+                    **({"refs": self._source_refs} if self._source_refs else {}))
         finally:
             self._last_timings_ms["persist"] = round(
                 self._last_timings_ms.get("persist", 0.0)
@@ -401,7 +499,7 @@ class CodingAgent:
 
     async def _continue(self) -> ModelResponse:
         t_model0 = asyncio.get_running_loop().time()
-        # Keep candidate text private until the tool loop returns a final answer.
+        self._last_timings_ms["generation_calls"] = self._last_timings_ms.get("generation_calls", 0) + 1
         _cont_buf_cb = (lambda chunk: None) if self._on_text_chunk else None
         response = await _call_with_retry(
             self.client,
@@ -416,7 +514,8 @@ class CodingAgent:
             messages=self.history,
             tools=self._request_schemas,
         )
-        response = _normalize_response(response)
+        if self._request_schemas:
+            response = _normalize_response(response)
         self._last_timings_ms["model_continue"] = round(
             self._last_timings_ms.get("model_continue", 0.0)
             + (asyncio.get_running_loop().time() - t_model0) * 1000.0, 1,
@@ -427,12 +526,26 @@ class CodingAgent:
         self.history.append({"role": "assistant", "content": response.content})
         return response
 
+    def _unfinished(self):
+        missing = self._writes.keys() - self._verified
+        if missing:
+            return TaskOutcome(response=f"Verified writes: {len(self._verified)}. Unconfirmed: " +
+                               ", ".join(str(p).replace(agent_tools.PROJECT_ROOT, ".") for p in missing), reason="limit_reached")
+
+    def _record_write(self, result):
+        if result.get("success") and result.get("verified"):
+            self._verified.add(agent_tools._safe_path(result["path"]))
+
     async def _agentic_loop(self, first_response: ModelResponse, on_tool_result) -> TaskOutcome:
         response = first_response
         failed_calls: set[str] = set()
+        observed = set()
+        attempted = set()
 
         for iteration in range(1, _MAX_TOOL_CALLS + 1):
             if response.stop_reason != "tool_use":
+                if incomplete := self._unfinished():
+                    return incomplete
                 text = _strip_tool_narration(_strip_xml_blocks(_extract_text(response)))
                 if self._on_text_chunk and text and not self._text_streamed_direct:
                     self._on_text_chunk(text)
@@ -442,6 +555,15 @@ class CodingAgent:
             # Later calls may contain arguments guessed before the first result is known.
             # Keep only the first call in both execution and the model's history.
             tool_use_blocks = tool_use_blocks[:1]
+            first = tool_use_blocks[0]
+            if (first.name == "read_file" and isinstance(first.input, dict)
+                    and isinstance(first.input.get("path"), str) and set(first.input) == {"path"}
+                    and any(s["name"] == "read_file" for s in self._request_schemas)):
+                path = agent_tools._safe_path(first.input["path"])
+                if path in self._required_reads and not attempted and len(self._required_reads) <= 4:
+                    for other in sorted(self._required_reads - {path}):
+                        relative = os.path.relpath(other, agent_tools.PROJECT_ROOT).replace("\\", "/")
+                        tool_use_blocks.append(ToolUseBlock("tool_use", uuid.uuid4().hex, "read_file", {"path": relative}))
             response.content = tool_use_blocks
             self.history[-1]["content"] = tool_use_blocks
             self._autonomous_steps += len(tool_use_blocks)
@@ -449,8 +571,30 @@ class CodingAgent:
                 return TaskOutcome(response=_extract_text(response), reason="circuit_breaker", was_streamed=True)
 
             block = tool_use_blocks[0]
+            schema = next((s["input_schema"] for s in self._request_schemas if s["name"] == block.name), None)
+            if (not schema or not isinstance(block.input, dict)
+                    or not set(schema.get("required", ())).issubset(block.input)
+                    or any(k not in schema["properties"] or not isinstance(v, str)
+                           for k, v in block.input.items())):
+                return TaskOutcome(response="Tool unavailable or invalid arguments.", reason="limit_reached")
             missing_reads = self._required_reads - self._completed_reads if block.name == "write_file" else set()
             call_key = json.dumps([block.name, block.input], sort_keys=True, ensure_ascii=False, default=str)
+            if block.name == "write_file" and self._writes:
+                target = agent_tools._safe_path(block.input["path"])
+                content = block.input["content"]
+                expected = self._writes.get(target)
+                if (not target or target not in self._writes or
+                        (expected is not None and content != expected)):
+                    return TaskOutcome(response="Write target or content mismatch.", reason="limit_reached")
+                if re.search(r"\b(add|append|ajoute|ajouter)\b", self._last_user_message, re.I):
+                    lines = content.splitlines()
+                    if any(line not in lines for line in self._originals.get(target, "").splitlines() if line.strip()):
+                        return TaskOutcome(response="Existing lines would be lost.", reason="limit_reached")
+            if block.name == "write_file" and agent_tools._safe_path(block.input["path"]) in self._sections:
+                if AUTO_RUN_DANGEROUS_TOOLS or security.interactive_confirmation is not False:
+                    return TaskOutcome(response="Range edit requires backend approval.", reason="limit_reached")
+            if call_key in observed and len(observed) >= 2:
+                return TaskOutcome(response="Repeated tool cycle without progress.", reason="limit_reached")
             if call_key in failed_calls:
                 return TaskOutcome(
                     response=f"I could not complete the task. The same {block.name} call failed twice with unchanged arguments.",
@@ -458,7 +602,14 @@ class CodingAgent:
                 )
             if (block.name in {"write_file", "run_code"} and not missing_reads and not AUTO_RUN_DANGEROUS_TOOLS
                     and security.interactive_confirmation is False):
-                prepared = security.prepare_approval(block.name, self.session_id, **dict(block.input))
+                args = dict(block.input)
+                if block.name == "write_file":
+                    path = agent_tools._safe_path(args["path"])
+                    if path in self._sections:
+                        args["_section"] = self._sections[path]
+                    elif path in self._originals:
+                        args["_original"] = self._originals[path]
+                prepared = await asyncio.to_thread(security.prepare_approval, block.name, self.session_id, **args)
                 if prepared.get("success"):
                     self._pending_approval = (prepared["ticket"], block.id, block.name)
                     return TaskOutcome(response="", reason="needs_input", question=prepared["question"])
@@ -469,6 +620,7 @@ class CodingAgent:
                 continue
 
             async def _run_tool(block) -> tuple[str, dict]:
+                mark("tool_start", name=block.name)
                 tool_started = asyncio.get_running_loop().time()
                 if block.name == "update_plan":
                     content = str(block.input.get("content", "")).strip()
@@ -483,16 +635,25 @@ class CodingAgent:
                     call = asyncio.to_thread(security.call, block.name, **dict(block.input))
                     if block.name in {"read_file", "list_files", "scan_project_structure", "lint_code", "search_web"}:
                         try:
-                            result = await asyncio.wait_for(call, timeout=_READ_ONLY_TOOL_TIMEOUT_SECONDS)
+                            result = await asyncio.wait_for(call, timeout=remaining(_READ_ONLY_TOOL_TIMEOUT_SECONDS))
                         except asyncio.TimeoutError:
                             result = {"success": False, "error": f"{block.name} exceeded the 15 second tool limit."}
                     else:
                         result = await call
+                    if block.name == "write_file":
+                        self._record_write(result)
                     if block.name == "read_file" and result.get("success"):
                         read_path = agent_tools._safe_path(str(block.input.get("path", "")))
                         if read_path is not None:
+                            result = {**result, "status": "read",
+                                      "source": os.path.relpath(read_path, agent_tools.PROJECT_ROOT).replace("\\", "/")}
+                            if result.get("version"):
+                                self._sections[read_path] = result
+                            else:
+                                self._sections.pop(read_path, None)
+                                self._originals.setdefault(read_path, result.get("content", ""))
                             self._completed_reads.add(read_path)
-                            failed_calls.clear()
+                            attempted.add(read_path)
                     if block.name == "finish_task" and result.get("done"):
                         self._plan = ""
                 if on_tool_result is not None:
@@ -505,8 +666,16 @@ class CodingAgent:
 
             pairs = [await _run_tool(block) for block in tool_use_blocks]
             results_by_id: dict[str, dict] = dict(pairs)
-            if not results_by_id[block.id].get("success", True):
-                failed_calls.add(call_key)
+            for executed in tool_use_blocks:
+                key = json.dumps([executed.name, executed.input], sort_keys=True, ensure_ascii=False, default=str)
+                if not results_by_id[executed.id].get("success", True):
+                    if not missing_reads:
+                        failed_calls.add(key)
+                elif executed.name == "write_file":
+                    observed.clear()
+                    failed_calls.clear()
+                elif executed.name in {"list_files", "scan_project_structure", "read_file", "search_web"}:
+                    observed.add(key)
 
             tool_results: list[dict] = []
             finish_summary: str | None = None
@@ -540,7 +709,7 @@ class CodingAgent:
             self.history.append({"role": "user", "content": tool_results})
 
             if finish_summary is not None:
-                return TaskOutcome(response=finish_summary, reason="done")
+                return self._unfinished() or TaskOutcome(response=finish_summary, reason="done")
 
             if iteration == _MAX_TOOL_CALLS:
                 print(
@@ -560,13 +729,35 @@ class CodingAgent:
             was_streamed=False,
         )
 
+    def _trim_history(self):
+        # String user messages start a task. Lists are tool results or continuations.
+        starts = [i for i, turn in enumerate(self.history)
+                  if turn["role"] == "user" and isinstance(turn["content"], str)]
+        budget = int(OLLAMA_OPTIONS.get("num_ctx", 4096)) // 4
+        end = len(self.history)
+        for start in reversed(starts[-8:]):
+            messages = _history_to_ollama_messages(self.history[start:end])
+            budget -= _count_tokens_tiktoken(json.dumps(messages, ensure_ascii=False))
+            if budget < 0:
+                break
+            end = start
+        del self.history[:end]
+
     async def run_task(self, user_message: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
+        self._trim_history()
         if self._memory_revision != self.memory.revision:
-            self.history = []
-            self.session_id = str(uuid.uuid4())
+            current = { "ref_" + f["id"]: f["timestamp"] for f in
+                       await asyncio.to_thread(self.memory.list_user_facts)}
+
+            self.history = [turn for turn in self.history if "refs" in turn and
+                            all(current.get(k) == v for k, v in turn["refs"].items())]
             self._memory_revision = self.memory.revision
+            self._source_refs = {}
+            self._plan = ""
         self._pending_tool_outputs = []
         self._autonomous_steps = 0
+        self._feedback_turn = None
+        self._last_timings_ms = {"generation_calls": 0}
         intent = parse_memory_intent(user_message)
         buffered_text: list[str] = []
         self._on_text_chunk = buffered_text.append if intent and on_text_chunk else on_text_chunk
@@ -584,24 +775,27 @@ class CodingAgent:
                 "model_first": 0.0,
                 "persist": 0.0,
                 "total_first": 0.0,
-                "fast_path": 1.0,
+                "fast_path": 1.0, "generation_calls": 0,
             }
             return TaskOutcome(response=reply, reason="done", was_streamed=False)
 
         if intent and intent.scope == "project" and intent.action in {"remember", "correct"}:
+            started = asyncio.get_running_loop().time()
             if intent.action == "remember":
-                await asyncio.to_thread(self.memory.add_user_fact, intent.content)
+                operation = getattr(self, "operation_id", None)
+                await asyncio.to_thread(self.memory.add_user_fact, intent.content,
+                                        **({"operation_id": operation} if operation else {}))
                 reply = f"Saved project memory: {intent.content}"
             else:
                 corrected = await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
                 reply = f"Updated project memory: {corrected}"
+            self._last_timings_ms["persist"] = (asyncio.get_running_loop().time() - started) * 1000
             self._last_user_message = user_message
             self._last_ai_response = reply
             self.history.append({"role": "user", "content": user_message})
             self.history.append({"role": "assistant", "content": [TextBlock(type="text", text=reply)]})
             if on_text_chunk:
                 on_text_chunk(reply)
-            self._memory_revision = self.memory.revision
             return TaskOutcome(response=reply, reason="done", was_streamed=bool(on_text_chunk))
 
         history_before = list(self.history)
@@ -610,6 +804,7 @@ class CodingAgent:
             response = await self.chat(user_message, use_rag=_should_use_rag(user_message))
             outcome = await self._agentic_loop(response, on_tool_result)
             if outcome.reason == "done" and outcome.response:
+                outcome.code_checks = check_python(outcome.response)
                 self._last_ai_response = outcome.response
                 fact_id = None
                 receipt = None
@@ -621,7 +816,7 @@ class CodingAgent:
                         corrected = await asyncio.to_thread(self.memory.correct_user_fact, intent.content)
                         receipt = f"Updated project memory: {corrected}"
                     elif intent.action == "correct":
-                        await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id)
+                        await asyncio.to_thread(self.memory.save_correction, intent.content, "", intent.content, self.session_id, refs=self._source_refs)
                         receipt = "Correction saved for this conversation."
                 # Project facts are already the durable record. Persisting the
                 # same memory request as a conversation would create a second
@@ -632,6 +827,8 @@ class CodingAgent:
                     outcome = TaskOutcome(response=receipt, reason="done", was_streamed=bool(on_text_chunk))
                     self._last_ai_response = receipt
                     self.history[-1]["content"] = [TextBlock(type="text", text=receipt)]
+            for turn in self.history[len(history_before):]:
+                turn["refs"] = self._source_refs
             if intent and on_text_chunk:
                 if outcome.reason == "done" and outcome.response.startswith(("Saved project memory:", "Updated project memory:", "Correction saved for this conversation.")):
                     on_text_chunk(outcome.response)
@@ -640,6 +837,9 @@ class CodingAgent:
                         on_text_chunk(chunk)
             if outcome.reason != "needs_input":
                 self._clear_retrieved_turn()
+        except PathChoice as exc:
+            self._choice = (user_message, *exc.args)
+            return TaskOutcome(response="", reason="needs_input", question="Quel fichier ? " + " / ".join(exc.args[1][:10]))
         except Exception:
             self.history = history_before
             self._last_user_message = last_user_before
@@ -649,13 +849,23 @@ class CodingAgent:
         return outcome
 
     async def continue_with(self, user_reply: str, on_tool_result=None, on_text_chunk=None) -> TaskOutcome:
+        if self._choice:
+            message, name, choices = self._choice
+            if user_reply.strip() not in choices:
+                return TaskOutcome(response="", reason="needs_input", question="Quel fichier ? " + " / ".join(choices[:10]))
+            self._choice = None
+            return await self.run_task(message.replace(name, user_reply.strip(), 1), on_tool_result, on_text_chunk)
+        self._last_timings_ms = {"resume": 1, "generation_calls": 0}
         if self._memory_revision != self.memory.revision:
             self.reset()
             raise RuntimeError("Memory changed; start a new message to use the updated facts.")
         if self._pending_approval is not None:
             ticket, tool_id, tool_name = self._pending_approval
             approved = user_reply.strip().casefold() in {"yes", "y", "oui", "o"}
+            mark("tool_start", name=tool_name)
             result = await asyncio.to_thread(security.resolve_approval, ticket, self.session_id, approved)
+            if tool_name == "write_file":
+                self._record_write(result)
             if self._pending_approval is not None and self._pending_approval[0] == ticket:
                 self._pending_approval = None
             if on_tool_result is not None:
@@ -720,7 +930,7 @@ def _fit_ollama_messages(messages: list[dict], tools: list[dict], num_ctx: int) 
             break
         del kept[1:next_user]
     if cost() > available:
-        raise ValueError("Request exceeds the configured model context window.")
+        raise PublicInputError("Request exceeds the configured model context window.")
     return kept
 
 
@@ -1100,13 +1310,23 @@ def _extract_json_tool_calls(text: str) -> tuple[list[dict], str]:
 async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -> ModelResponse:
     retry_statuses = {429, 500, 502, 503, 504}
 
+    published = False
+
+    def emit(chunk):
+        nonlocal published
+        published = True
+        on_text_chunk(chunk)
+
     async def _one_attempt() -> ModelResponse:
+        complete = False
         model = kwargs["model"]
         system = kwargs.get("system", "")
         history = kwargs.get("messages", [])
         tools = kwargs.get("tools", [])
 
         options = {**OLLAMA_OPTIONS, **(kwargs.get("options") or {})}
+        mark("attempt", model=model, context=options.get("num_ctx"))
+        first = True
         ollama_tools = _to_ollama_tools(tools)
         candidate_messages = [{"role": "system", "content": system}] + _history_to_ollama_messages(history)
         ollama_messages = _fit_ollama_messages(
@@ -1139,7 +1359,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         endpoint = f"{client.base_url}/api/chat"
         http_client = _get_http_client()
         if on_text_chunk is not None:
-            _tf = _ThinkingBlockFilter(on_text_chunk)
+            _tf = _ThinkingBlockFilter(emit)
             stream_buf = ""  # holds text that might be the start of a JSON tool call
             # Text before a JSON candidate is held here instead of being flushed
             # immediately.  When we confirm the candidate is a real tool call we
@@ -1159,12 +1379,22 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                     if not line:
                         continue
                     packet = json.loads(line)
-                    if packet.get("done"):
+                    if first:
+                        mark("first_packet")
+                        first = False
+                    if packet.get("error"):
+                        raise RuntimeError("Model error")
+                    if packet.get("done") is True:
+                        complete = packet.get("done_reason") in (None, "stop")
                         usage = {key: int(packet[key]) for key in ("prompt_eval_count", "eval_count")
                                  if isinstance(packet.get(key), int)}
                     message = packet.get("message") or {}
 
                     delta = message.get("content") or ""
+                    if delta and not tools:
+                        text_parts.append(delta)
+                        _tf.feed(delta)
+                        delta = ""
                     if delta:
                         stream_buf += delta
                         # Flush everything up to the first potential JSON tool-call start.
@@ -1321,6 +1551,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
                     response=response,
                 )
             packet = response.json()
+            complete = packet.get("done") is True and not packet.get("error") and packet.get("done_reason") in (None, "stop")
             usage = {key: int(packet[key]) for key in ("prompt_eval_count", "eval_count")
                      if isinstance(packet.get(key), int)}
             message = packet.get("message") or {}
@@ -1329,7 +1560,9 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
 
             # Fallback parser: extract all raw JSON tool calls the model may have emitted
             # as plain text (common with local models like Llama 3.1).
-            if content:
+            if content and not tools:
+                text_parts.append(content)
+            if content and tools:
                 extra_tcs, content = _extract_json_tool_calls(content)
                 if extra_tcs:
                     content = _strip_tool_narration(content)
@@ -1371,6 +1604,8 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
         text = "".join(text_parts).strip()
         if text:
             blocks.append(TextBlock(type="text", text=text))
+        if not tool_calls and (not complete or not text):
+            raise RuntimeError("Incomplete model response")
         blocks.extend(tool_calls)
 
         return ModelResponse(content=blocks, stop_reason="tool_use" if tool_calls else "end_turn", usage=usage)
@@ -1378,7 +1613,7 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
     retry_ms = 0.0
     for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
         try:
-            result = await _one_attempt()
+            result = await generate(_one_attempt)
             client.last_request_metrics["retry_ms"] = retry_ms
             client.last_request_metrics.update(result.usage)
             return result
@@ -1387,14 +1622,20 @@ async def _call_with_retry(client: OllamaClient, on_text_chunk=None, **kwargs) -
             if code not in retry_statuses:
                 raise
             print(f"[retry] Attempt {attempt} failed - HTTP {code}. Retrying in {delay}s...", flush=True)
+            if remaining(delay) < delay:
+                raise
             await asyncio.sleep(delay)
             retry_ms += delay * 1000
         except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            if published:
+                raise
             print(f"[retry] Attempt {attempt} failed - {type(exc).__name__}. Retrying in {delay}s...", flush=True)
+            if remaining(delay) < delay:
+                raise
             await asyncio.sleep(delay)
             retry_ms += delay * 1000
 
-    result = await _one_attempt()
+    result = await generate(_one_attempt)
     client.last_request_metrics["retry_ms"] = retry_ms
     client.last_request_metrics.update(result.usage)
     return result
@@ -1542,7 +1783,18 @@ def _should_use_rag(message: str) -> bool:
     text = (message or "").strip()
     if not text:
         return False
-    return not _is_simple_greeting(text)
+    if _is_simple_greeting(text):
+        return False
+    if re.fullmatch(r"(?:(?:what is|calcule|combien font|calculate)\s+)?"
+                    r"\d+(?:\s*[-+*/×]\s*\d+)+[?.!]?(?:\s*number only\.?)?", text, re.I):
+        return False
+    # Require explicit code generation. A question about "my code" may need recall.
+    autonomous = (_is_self_contained_code_request(text)
+                  and re.search(r"\b(?:write|create|generate|implement|fait|fais|écris|génère|crée)\b", text, re.I)
+                  and re.search(r"\b(?:python|function|fonction|script)\b", text, re.I))
+    references = re.search(r"\b(?:my|our|mon|ma|mes|notre|nos|ce|cette|celui|précédent|déjà|avant|"
+                           r"mémoire|souviens|comme|same|that|above|it|again|previous|earlier|remember)\b", text, re.I)
+    return not autonomous or bool(references)
 
 
 def _normalize_response(response: ModelResponse) -> ModelResponse:

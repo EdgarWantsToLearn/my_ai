@@ -241,7 +241,7 @@ class TestSimpleTextResponse(AgentTestBase):
         self.mock_memory.revision = 1
         self.mock_api.side_effect = [_text_response("No record.")]
         await self.agent.run_task("What do you know now?")
-        self.assertNotEqual(self.agent.session_id, previous_session)
+        self.assertEqual(self.agent.session_id, previous_session)
         self.assertNotIn("forgotten fact", str(self.agent.history))
 
     async def test_persistence_failure_is_reported(self):
@@ -379,7 +379,7 @@ class TestFileActionOrder(AgentTestBase):
             _text_response("Created output.txt"),
         ]
         def result(name, **kwargs):
-            return {"success": True, "content": "source"} if name == "read_file" else {"success": True, "verified": True}
+            return {"success": True, "content": "source"} if name == "read_file" else {"success": True, "verified": True, "path": kwargs["path"]}
         self.mock_security.call.side_effect = result
         with patch.object(core, "AUTO_RUN_DANGEROUS_TOOLS", True):
             outcome = await self.agent.run_task("Read source.txt, then create output.txt containing exactly ok.")
@@ -512,7 +512,7 @@ class TestCircuitBreaker(AgentTestBase):
         with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             # Every API call returns a tool_use block — the loop never escapes.
             self.mock_api.return_value = _tool_response(
-                "tu_loop", "run_code", {"code": "print('hello')"}
+                "tu_loop", "list_files", {"directory": "."}
             )
             self.mock_security.call.return_value = {
                 "success": True,
@@ -526,7 +526,7 @@ class TestCircuitBreaker(AgentTestBase):
     async def test_autonomous_steps_counter_exceeds_limit(self):
         with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
-                "tu_loop", "run_code", {"code": "x = 1"}
+                "tu_loop", "list_files", {"directory": "."}
             )
             self.mock_security.call.return_value = {"success": True, "output": ""}
 
@@ -555,7 +555,7 @@ class TestCircuitBreaker(AgentTestBase):
     async def test_circuit_breaker_resets_on_new_run_task(self):
         with patch("agent.core._MAX_AUTONOMOUS_STEPS", 2):
             self.mock_api.return_value = _tool_response(
-                "tu_loop", "run_code", {"code": "x = 1"}
+                "tu_loop", "list_files", {"directory": "."}
             )
             self.mock_security.call.return_value = {"success": True, "output": ""}
             await self.agent.run_task("Loop forever.")
@@ -577,7 +577,7 @@ class TestDependentToolOrder(AgentTestBase):
             nonlocal written
             if name == "write_file":
                 written = True
-                return {"success": True}
+                return {"success": True, "verified": True, "path": kwargs["path"]}
             observed.append((kwargs["path"], written))
             return {"success": written, "content": "saved"}
 
@@ -640,7 +640,7 @@ class TestOllamaGpuOptions(unittest.IsolatedAsyncioTestCase):
 
         def handle(request):
             payloads.append(json.loads(request.content))
-            return httpx.Response(200, json={"message": {"content": "ok"}})
+            return httpx.Response(200, json={"done": True, "message": {"content": "ok"}})
 
         defaults = {"num_gpu": 99, "main_gpu": 0}
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:

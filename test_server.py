@@ -140,6 +140,10 @@ def test_two_connections_do_not_generate_concurrently():
     state = {"active": 0, "peak": 0}
     class CountingAgent(FakeAgent):
         async def run_task(self, user_text, on_tool_result=None, on_text_chunk=None):
+            from agent.runtime import generate
+            return await generate(self.generate_one)
+
+        async def generate_one(self):
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
             await asyncio.sleep(.1)
@@ -221,7 +225,10 @@ def test_ws_accepts_query_token_when_configured():
 def test_startup_warmup_uses_gpu_options():
     from unittest.mock import AsyncMock
 
-    client = SimpleNamespace(post=AsyncMock())
+    from unittest.mock import MagicMock
+    response = MagicMock()
+    response.json.return_value = {"done": True, "message": {"content": "hi"}}
+    client = SimpleNamespace(post=AsyncMock(return_value=response))
     defaults = {"num_gpu": 99, "main_gpu": 0}
     with patch("agent.core._get_http_client", return_value=client), patch.object(server, "OLLAMA_OPTIONS", defaults):
         asyncio.run(server._warm_ollama())

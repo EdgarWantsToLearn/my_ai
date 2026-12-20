@@ -7,7 +7,7 @@ Three collections:
 """
 
 import hashlib
-import json
+from functools import wraps
 import os
 import re
 import threading
@@ -37,6 +37,35 @@ from config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
 _QUERY_WORDS = {"remember", "correction", "question", "what", "which", "where", "when", "why", "how", "this", "that", "project", "session", "from", "have", "does", "quel", "quelle", "quels", "quelles", "est", "pour", "dans", "avec", "projet", "code", "name", "nom", "the", "des", "une", "les", "notre", "votre", "please", "private", "phrase", "information", "fact"}
 
 
+class PublicInputError(ValueError):
+    """An input error safe to return to the client."""
+
+
+def _with_current_sources(write):
+    """Serialize derived writes with corrections and reject outdated versions."""
+    @wraps(write)
+    def checked(self, *args, **kwargs):
+        refs = kwargs.get("refs") or getattr(args[0] if args else kwargs.get("exchange_text"), "refs", {})
+        if not refs:
+            return write(self, *args, **kwargs)
+        with self._fact_lock:
+            row = self.knowledge.get(ids=[key[4:] for key in refs], include=["metadatas"])
+            current = {"ref_" + k: v.get("timestamp") for k, v in zip(row["ids"], row["metadatas"])}
+            if refs != current:
+                raise PublicInputError("Memory changed during this turn. Please retry.")
+            return write(self, *args, **kwargs)
+    return checked
+
+
+class RetrievedText(str):
+    """Text with project source versions, kept out of the model prompt."""
+
+    def __new__(cls, text, refs):
+        obj = super().__new__(cls, text)
+        obj.refs = refs
+        return obj
+
+
 class MemoryUnavailableError(RuntimeError):
     """The memory store could not answer a search; an empty search is different."""
 
@@ -56,13 +85,16 @@ def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
     topic_words = {w.casefold() for w in words if len(w) >= 4 and w.casefold() not in _QUERY_WORDS}
     documents, distances, metadata = results["documents"][0], results["distances"][0], results["metadatas"][0]
     kept = []
-    for doc, distance, meta in zip(documents, distances, metadata):
+    for i, (doc, distance, meta) in enumerate(zip(documents, distances, metadata)):
         doc_words = {w.casefold() for w in re.findall(r"\b[\w-]+\b", doc)}
         if identifiers and not identifiers.intersection(doc_words):
             continue
         limit = max_distance if identifiers or topic_words.intersection(doc_words) else 0.30
         if distance <= limit:
-            kept.append((doc, distance, meta))
+            refs = {k: v for k, v in (meta or {}).items() if k.startswith("ref_")}
+            if (meta or {}).get("source") == "user_memory" and results.get("ids"):
+                refs["ref_" + results["ids"][0][i]] = meta.get("timestamp", "")
+            kept.append((RetrievedText(doc, refs) if refs else doc, distance, meta))
     return ([v[0] for v in kept], [v[1] for v in kept], [v[2] for v in kept])
 
 
@@ -125,13 +157,6 @@ class Memory:
             else:
                 raise
 
-        # Persistent pending-feedback file: survives process crashes.
-        # Stored next to the chroma_db folder (e.g. data/last_exchange.json).
-        _data_dir = os.path.dirname(os.path.abspath(persist_dir))
-        self._pending_file = os.path.join(_data_dir, "last_exchange.json")
-
-        # Restore ID from disk so boost_last_exchange() works after a restart.
-        self._last_exchange_id: str = self._load_pending_id()
         self.revision = 0
 
     def _open_collection(self, name: str):
@@ -165,7 +190,16 @@ class Memory:
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
-    def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default", fact_id: str | None = None):
+    def _invalidate_refs(self, entry_id, timestamp):
+        for collection in (self.conversations, self.knowledge, self.corrections):
+            ids = collection.get(where={"ref_" + entry_id: timestamp}, include=[])["ids"]
+            if ids:
+                collection.delete(ids=ids)
+                if collection.get(ids=ids, include=[])["ids"]:
+                    raise MemoryUnavailableError("Source cleanup failed.")
+
+    @_with_current_sources
+    def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default", fact_id: str | None = None, refs=None):
         """Save a question + answer pair to long-term memory with utility_score=1."""
         doc = f"User: {user_msg}\nAssistant: {ai_msg}"
         entry_id = str(uuid.uuid4())
@@ -176,63 +210,37 @@ class Memory:
                 "session": session_id,
                 "timestamp": datetime.now().isoformat(),
                 "utility_score": 1,
+                **(refs or {}),
                 **({"fact_id": fact_id} if fact_id else {}),
             }],
         )
-        self._last_exchange_id = entry_id
-        self._save_pending_id(entry_id)
+        return entry_id
 
-    def boost_last_exchange(self):
-        """
-        Set utility_score=5 on the most recently saved exchange.
-        Called when the user confirms an answer was correct (Enter in feedback loop).
-        ChromaDB update replaces metadata entirely, so we fetch first to preserve
-        existing fields (session, timestamp) before writing back.
-        After a successful update the pending-feedback file is removed so the
-        same exchange cannot be double-boosted on the next restart.
-        """
-        if not self._last_exchange_id:
-            return
-        result = self.conversations.get(ids=[self._last_exchange_id])
-        if not result["ids"]:
-            self._clear_pending_id()
-            return
-        meta = result["metadatas"][0]
-        meta["utility_score"] = 5
-        self.conversations.update(
-            ids=[self._last_exchange_id],
-            metadatas=[meta],
-        )
-        self._clear_pending_id()
+    def rate_exchange(self, entry_id, session_id):
+        with self._fact_lock:
+            row = self.conversations.get(ids=[entry_id], include=["metadatas"])
+            if not row["ids"] or row["metadatas"][0].get("session") != session_id:
+                raise PublicInputError("Unknown exchange in this session.")
+            self.conversations.update(ids=[entry_id], metadatas=[{"utility_score": 5}])
 
-    # ── Pending-feedback persistence ───────────────────────────────────────────
-
-    def _load_pending_id(self) -> str:
-        """Read last exchange ID from disk. Returns '' on missing/corrupt file."""
-        try:
-            with open(self._pending_file, "r", encoding="utf-8") as f:
-                return json.load(f).get("id", "")
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return ""
-
-    def _save_pending_id(self, entry_id: str):
-        """Atomically persist entry_id so it survives a process crash."""
-        tmp = self._pending_file + f".{uuid.uuid4().hex}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"id": entry_id, "saved_at": datetime.now().isoformat()}, f)
-            os.replace(tmp, self._pending_file)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-
-    def _clear_pending_id(self):
-        """Remove the pending-feedback file after a successful boost (or if stale)."""
-        try:
-            os.remove(self._pending_file)
-        except FileNotFoundError:
-            pass
-        self._last_exchange_id = ""
+    def purge_private(self, cutoff, *, confirm=False):
+        """Offline maintenance only. Preview by default, skip undated records."""
+        count = 0
+        with self._fact_lock:
+            for collection, where in (
+                (self.conversations, {"session": {"$ne": ""}}),
+                (self.corrections, {"scope": "session"}),
+                (self.knowledge, {"source": "summary"}),
+            ):
+                rows = collection.get(where=where, include=["metadatas"])
+                expired = [key for key, meta in zip(rows["ids"], rows["metadatas"])
+                           if meta.get("session") and meta.get("timestamp")
+                           and datetime.fromisoformat(meta["timestamp"]) < cutoff]
+                count += len(expired)
+                if confirm:
+                    for offset in range(0, len(expired), 500):
+                        collection.delete(ids=expired[offset:offset+500])
+        return count
 
     def search_conversations(self, query: str, n: int = 3, session_id: str | None = None) -> list[str]:
         fetch = max(n, 8)
@@ -277,18 +285,27 @@ class Memory:
             )
         return len(chunks)
 
-    def add_user_fact(self, text: str) -> str:
-        """Store one explicit user fact and return its stable identity."""
-        entry_id = str(uuid.uuid4())
-        self.knowledge.add(
-            documents=[text], ids=[entry_id],
-            metadatas=[{"source": "user_memory", "chunk": 0, "content_hash": "",
-                        "timestamp": datetime.now().isoformat()}],
-        )
-        stored = self.knowledge.get(ids=[entry_id], include=["documents"])
-        if stored["ids"] != [entry_id] or stored["documents"] != [text]:
-            raise MemoryUnavailableError("Project memory could not be verified after saving.")
-        return entry_id
+    def _verify_fact(self, entry_id, expected):
+        row = self.knowledge.get(ids=[entry_id], include=["documents"])
+        if row["ids"] != [entry_id] or row["documents"] != [expected]:
+            raise MemoryUnavailableError("Project memory could not be verified.")
+
+    def add_user_fact(self, text: str, operation_id=None) -> str:
+        with self._fact_lock:
+            entry_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "fact:" + operation_id) if operation_id else uuid.uuid4())
+            rows = self.knowledge.get(where={"source": "user_memory"}, include=["documents"])
+            for key, doc in zip(rows["ids"], rows["documents"]):
+                if key == entry_id and doc != text:
+                    raise PublicInputError("Operation already used.")
+                if doc == text:
+                    return key
+            self.knowledge.add(
+                documents=[text], ids=[entry_id],
+                metadatas=[{"source": "user_memory", "chunk": 0, "content_hash": "",
+                            "timestamp": datetime.now().isoformat()}],
+            )
+            self._verify_fact(entry_id, text)
+            return entry_id
 
     def is_document_known(self, content_hash: str) -> bool:
         """Return True if a document with this MD5 hash is already in the knowledge base."""
@@ -383,7 +400,7 @@ class Memory:
             statement.strip(), re.IGNORECASE,
         )
         if not match and not natural:
-            raise ValueError("Correction must state a subject and its new value.")
+            raise PublicInputError("Correction must state a subject and its new value.")
         if not natural:
             subject, value, replaced = (part.strip() if part else "" for part in match.groups())
             subject_prefixes = (f"{subject} is ", f"{subject} est ")
@@ -393,13 +410,20 @@ class Memory:
             matches = [(entry_id, doc, meta) for entry_id, doc, meta in zip(existing["ids"], existing["documents"], existing["metadatas"])
                        if any(doc.casefold().startswith(prefix.casefold()) for prefix in subject_prefixes)]
             if replaced:
-                matches = [(entry_id, doc, meta) for entry_id, doc, meta in matches
-                           if replaced.casefold() in doc.casefold()]
+                expected = replaced
+                if natural:
+                    # An abbreviated previous value inherits the property label.
+                    label, _, _ = value.rpartition(" ")
+                    if label and not replaced.casefold().startswith(label.casefold() + " "):
+                        expected = f"{label} {replaced}"
+                candidates = {f"{prefix}{expected}".casefold() for prefix in subject_prefixes}
+                matches = [row for row in matches if row[1].strip().removesuffix(".").casefold() in candidates]
             if not matches:
-                raise ValueError("No project fact matches this correction and its previous value.")
+                raise PublicInputError("No project fact matches this correction and its previous value.")
             if len(matches) > 1:
-                raise ValueError("Several project facts match this correction; specify the previous value more precisely.")
+                raise PublicInputError("Several project facts match this correction; specify the previous value more precisely.")
             entry_id, old, meta = matches[0]
+            self._invalidate_refs(entry_id, meta["timestamp"])
             new_meta = dict(meta)
             new_meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
             self.knowledge.update(ids=[entry_id], documents=[canonical], metadatas=[new_meta])
@@ -417,36 +441,42 @@ class Memory:
 
     def edit_user_fact(self, entry_id: str, content: str) -> dict:
         if not content.strip():
-            raise ValueError("Fact content is required.")
+            raise PublicInputError("Fact content is required.")
         with self._fact_lock:
             row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
             if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
-                raise ValueError("Unknown project memory ID.")
+                raise PublicInputError("Unknown project memory ID.")
             meta = dict(row["metadatas"][0])
+            self._invalidate_refs(entry_id, meta["timestamp"])
             meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
             self.knowledge.update(ids=[entry_id], documents=[content.strip()], metadatas=[meta])
+            self._verify_fact(entry_id, content.strip())
             self.revision += 1
         return {"id": entry_id, "content": content.strip(), "scope": "project"}
 
     def forget_user_fact(self, entry_id: str) -> bool:
-        row = self.knowledge.get(ids=[entry_id], include=["documents", "metadatas"])
-        if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
-            return False
-        self.knowledge.delete(ids=[entry_id])
-        # Delete only corrections explicitly linked to this fact. Conversation
-        # records and unrelated corrections have independent ownership.
-        linked = self.corrections.get(where={"fact_id": entry_id})
-        if linked["ids"]:
-            self.corrections.delete(ids=linked["ids"])
-        exchanges = self.conversations.get(where={"fact_id": entry_id})
-        if exchanges["ids"]:
-            self.conversations.delete(ids=exchanges["ids"])
-        self.revision += 1
-        return True
+        with self._fact_lock:
+            row = self.knowledge.get(ids=[entry_id], include=["metadatas"])
+            if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
+                return False
+            self._invalidate_refs(entry_id, row["metadatas"][0]["timestamp"])
+            # Keep the source until cleanup succeeds so a retry can finish it.
+            for collection in (self.corrections, self.conversations):
+                linked = collection.get(where={"fact_id": entry_id})["ids"]
+                if linked:
+                    collection.delete(ids=linked)
+                    if collection.get(ids=linked)["ids"]:
+                        raise MemoryUnavailableError("Incomplete cleanup.")
+            self.knowledge.delete(ids=[entry_id])
+            if self.knowledge.get(ids=[entry_id])["ids"]:
+                raise MemoryUnavailableError("Deletion could not be verified.")
+            self.revision += 1
+            return True
 
     # ── Corrections (auto-learning) ────────────────────────────────────────────
 
-    def save_correction(self, question: str, wrong_answer: str, correct_answer: str, session_id: str | None = None, fact_id: str | None = None):
+    @_with_current_sources
+    def save_correction(self, question: str, wrong_answer: str, correct_answer: str, session_id: str | None = None, fact_id: str | None = None, refs=None):
         """
         Save a user correction as verified knowledge.
         This is the core of auto-learning: the AI learns from its mistakes.
@@ -464,6 +494,7 @@ class Memory:
                 "question": question,
                 "timestamp": datetime.now().isoformat(),
                 "type": "user_correction",
+                **(refs or {}),
                 "scope": "session" if session_id else "project",
                 "session": session_id or "",
                 **({"fact_id": fact_id} if fact_id else {}),
@@ -518,19 +549,7 @@ class Memory:
             recency_weight=0.35,
         )
 
-    def save_positive_feedback(self, question: str, good_answer: str):
-        """
-        Mark a good answer as confirmed knowledge.
-        Reinforces what the AI does well.
-        """
-        doc = f"Confirmed good answer:\nQuestion: {question}\nAnswer: {good_answer}"
-        self.knowledge.add(
-            documents=[doc],
-            ids=[str(uuid.uuid4())],
-            metadatas=[{"source": "user_validated", "timestamp": datetime.now().isoformat()}],
-        )
-
-    # ── Near-duplicate detection ───────────────────────────────────────────────
+    # Near-duplicate detection
 
     def find_similar_chunk(
         self,
@@ -621,6 +640,7 @@ class Memory:
 
     # ── Summarisation ──────────────────────────────────────────────────────────
 
+    @_with_current_sources
     def summarize_old_exchange(self, exchange_text: str, session_id: str = "default"):
         """
         Compress a conversation exchange that is about to be dropped from the
@@ -654,6 +674,7 @@ class Memory:
             ids=[str(uuid.uuid4())],
             metadatas=[{
                 "source": "summary",
+                **getattr(exchange_text, "refs", {}),
                 "session": session_id,
                 "timestamp": datetime.now().isoformat(),
                 "content_hash": content_hash,

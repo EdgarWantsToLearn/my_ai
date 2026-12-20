@@ -19,6 +19,11 @@ def parse_memory_intent(message: str) -> MemoryIntent | None:
         return None
     if re.match(r"^(?:save|enregistre)\s+(?:(?:this|the|ce|le|la)\s+)?(?:file|fichier)\b", text, re.I):
         return None
+    # A named destination or source belongs to the file workflow.
+    if re.match(r"^(?:please\s+)?(?:save|enregistre|corrige|correct)\b", text, re.I) and re.search(
+        r"\b[\w.-]+\.[a-z][\w-]{0,11}\b", text, re.I
+    ):
+        return None
     private = bool(_PRIVATE.search(text))
     text = _PRIVATE.sub("", text).strip(" ,:;-")
     correction = _CORRECT.match(text)

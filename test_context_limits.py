@@ -167,7 +167,7 @@ def test_ollama_usage_and_context_truncation_are_recorded():
 
     async def check():
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
-            "message": {"content": "ok"}, "prompt_eval_count": 240, "eval_count": 7,
+            "done": True, "message": {"content": "ok"}, "prompt_eval_count": 240, "eval_count": 7,
         }))
         async with httpx.AsyncClient(transport=transport) as http_client:
             with patch.object(core, "_get_http_client", return_value=http_client):
