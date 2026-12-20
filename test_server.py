@@ -211,9 +211,9 @@ def test_ws_rejects_invalid_token_when_configured(token):
     assert closed.value.reason == "Invalid authentication token"
 
 
-def test_ws_accepts_query_token_when_configured():
+def test_ws_accepts_header_token_when_configured():
     with patch.object(server, "CodingAgent", FakeAgent), patch.object(server, "WS_SHARED_TOKEN", "secret-token"), patch.object(server, "ALLOW_MISSING_ORIGIN", True), patch.object(server, "_warm_ollama", _noop_warm_ollama):
-        with _make_client().websocket_connect("/ws?token=secret-token") as ws:
+        with _make_client().websocket_connect("/ws", headers={"x-agent-token": "secret-token"}) as ws:
             ws.send_text('{"message":"hello"}')
             frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
 

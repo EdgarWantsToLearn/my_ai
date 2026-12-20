@@ -51,6 +51,7 @@ def _make_memory(tmp_dir: str):
 # Section A — ChromaDB OllamaEmbeddingFunction
 # =============================================================================
 
+@pytest.mark.chroma
 class TestEmbeddingFunctionUnit(unittest.TestCase):
     """Unit tests that do not call Ollama (no network)."""
 
@@ -125,6 +126,7 @@ class TestEmbeddingFunctionUnit(unittest.TestCase):
         fake_client.create_collection.assert_not_called()
 
 
+@pytest.mark.ollama
 class TestEmbeddingFunctionIntegration(unittest.TestCase):
     """Integration tests — require Ollama + nomic-embed-text."""
 
@@ -241,12 +243,16 @@ class TestChunkText(unittest.TestCase):
         finally:
             ingest._LI_SPLITTER_AVAILABLE = original
 
+    @pytest.mark.optional
     def test_llama_index_splitter_available(self):
         """LlamaIndex SentenceSplitter must be importable."""
         import ingest
         if not ingest._LI_SPLITTER_AVAILABLE:
             self.skipTest("llama-index-core not installed")
         self.assertTrue(ingest._LI_SPLITTER_AVAILABLE)
+        chunks = ingest._chunk_text("Orion uses port 7101. " * 200)
+        self.assertGreater(len(chunks), 1)
+        self.assertIn("7101", chunks[0])
 
 
 # =============================================================================
@@ -291,12 +297,18 @@ class TestIngestFolderUnit(unittest.TestCase):
             shutil.rmtree(tmp_folder, ignore_errors=True)
             shutil.rmtree(tmp_chroma, ignore_errors=True)
 
+    @pytest.mark.optional
     def test_llama_index_reader_available(self):
         """LlamaIndex SimpleDirectoryReader must be importable."""
         import ingest
         if not ingest._LI_READER_AVAILABLE:
             self.skipTest("llama-index-core not installed")
         self.assertTrue(ingest._LI_READER_AVAILABLE)
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "probe.txt").write_text("Orion 7101", encoding="utf8")
+            docs = ingest.SimpleDirectoryReader(input_dir=folder).load_data()
+            self.assertEqual([doc.text for doc in docs], ["Orion 7101"])
 
     def test_iter_supported_files_recurses_into_subfolders(self):
         import ingest
@@ -380,6 +392,10 @@ class TestIngestFolderUnit(unittest.TestCase):
         mem = memory_mod.Memory.__new__(memory_mod.Memory)
         mem.knowledge = MagicMock()
         mem.corrections = MagicMock()
+        from agent.documents import Documents
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        mem.documents = Documents(directory.name, mem.knowledge, "test")
         mem.knowledge.count.side_effect = AssertionError("count should not be called")
         mem.corrections.count.side_effect = AssertionError("count should not be called")
         mem.knowledge.query.return_value = {
@@ -462,6 +478,7 @@ class TestIngestFolderUnit(unittest.TestCase):
         self.assertLess(batched_ms * 5, scalar_ms)
 
 
+@pytest.mark.ollama
 class TestIngestFolderIntegration(unittest.TestCase):
     """Integration tests requiring Ollama."""
 
@@ -866,6 +883,7 @@ class TestCsvReadUnit(unittest.TestCase):
         self.assertIn("col1:", text)
 
 
+@pytest.mark.ollama
 class TestIngestJsonIntegration(unittest.TestCase):
     """
     Integration tests that actually embed JSON content via Ollama.

@@ -322,6 +322,15 @@ def _ingest_chunks(chunks: list[str], source: str, memory: Memory, start_index: 
     if not chunks:
         return 0, 0
 
+    if isinstance(memory, Memory) and hasattr(memory, "documents"):
+        if start_index:
+            raise ValueError("Versioned imports require a complete source")
+        before = memory.documents.active().get(source)
+        memory.documents.publish(source, chunks)
+        if before == memory.documents.active()[source]:
+            return 0, len(chunks)
+        return len(chunks), 0
+
     if hasattr(memory, "find_similar_chunks"):
         existing_ids = memory.find_similar_chunks(chunks)
     else:
@@ -447,17 +456,34 @@ def _report(label: str, added: int, skipped: int):
 
 # ── Ingest functions ───────────────────────────────────────────────────────────
 
-def ingest_file(path: str, memory: Memory):
+def _publish(memory, source, chunks, previous=None, initial=None):
+    def validate():
+        if initial and not os.path.samestat(initial, os.stat(source)):
+            raise RuntimeError("Source replaced during ingestion")
+        if initial and (initial.st_size, initial.st_mtime_ns) != (os.stat(source).st_size, os.stat(source).st_mtime_ns):
+            raise RuntimeError("Source changed during ingestion")
+    splitter = "sentence-512-64-v1" if _LI_SPLITTER_AVAILABLE else "words-500-100-v1"
+    count = memory.documents.publish(source, chunks, previous=previous, validate=validate, splitter=splitter)
+    _report(source, count, 0)
+    return True
+
+
+def ingest_file(path: str, memory: Memory, *, previous=None):
     ext = os.path.splitext(path)[1].lower()
     name = os.path.basename(path)
     source_identity = os.path.abspath(path) if isinstance(memory, Memory) else name
 
     try:
+        managed = isinstance(memory, Memory) and hasattr(memory, "documents")
+        initial = os.stat(path) if managed else None
         if ext == ".pdf":
             text = read_pdf(path)
         elif ext in (".txt", ".py", ".md"):
             text = read_txt(path)
         elif ext == ".json":
+            if managed:
+                chunks = (chunk for record in _iter_json_ingest_payloads(path) for chunk in _chunk_text(record))
+                return _publish(memory, source_identity, chunks, previous, initial)
             initial_stat = os.stat(path)
             payload_count = sum(1 for _ in _iter_json_ingest_payloads(path))
             source_stat = os.stat(path)
@@ -527,6 +553,8 @@ def ingest_file(path: str, memory: Memory):
             console.print(f"[yellow]SKIP[/yellow] {name} (unsupported format)")
             return
 
+        if managed:
+            return _publish(memory, source_identity, _chunk_text(text) if text.strip() else [], previous, initial)
         if not text.strip():
             console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
             return
@@ -550,6 +578,8 @@ def ingest_url(url: str, memory: Memory):
             return
 
         chunks = _chunk_text(text)
+        if isinstance(memory, Memory) and hasattr(memory, "documents"):
+            return _publish(memory, url, chunks)
         added, skipped = _ingest_chunks(chunks, source=url, memory=memory)
         _report(title, added, skipped)
         return True
@@ -605,6 +635,9 @@ def _ingest_folder_with_reader(folder: str, memory: Memory):
                 src = os.path.relpath(src, folder) if os.path.isabs(src) else src
             by_source[src].append(node.get_content())
         for src, chunks in by_source.items():
+            if isinstance(memory, Memory) and hasattr(memory, "documents"):
+                _publish(memory, src, chunks)
+                continue
             added, skipped = _ingest_chunks(chunks, source=src, memory=memory)
             _report(src, added, skipped)
     return 0
@@ -624,6 +657,13 @@ def main():
 
     target = sys.argv[1]
     memory = Memory()
+    if target == "--remove-source" and len(sys.argv) == 3:
+        memory.documents.remove(os.path.abspath(sys.argv[2]))
+        return
+    if target == "--move-source" and len(sys.argv) == 4:
+        if not ingest_file(sys.argv[3], memory, previous=os.path.abspath(sys.argv[2])):
+            sys.exit(1)
+        return
     failures = 0
 
     # URL

@@ -1,6 +1,7 @@
 """Local integration gate: requires running Ollama with both configured models."""
 
 import sys
+import os
 import time
 import tempfile
 import subprocess
@@ -10,7 +11,21 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from config import MODEL_SMART, OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL, OLLAMA_OPTIONS
+from config import MODEL_FAST, MODEL_SMART, OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL, OLLAMA_OPTIONS
+
+
+def check_reply(answer, event):
+    final = event.get("response") or ""
+    if (event["type"] != "done" or (answer or final).strip() != "5"
+            or (final and final.strip() != "5")):
+        raise RuntimeError("Unexpected arithmetic reply")
+
+
+def check_gpu(model):
+    total = model.get("size", 0)
+    used = model.get("size_vram", 0)
+    if total <= 0 or used < total * 0.95:
+        raise RuntimeError("Expected at least 95% GPU residency")
 
 
 def check_backend(temp: str) -> None:
@@ -19,6 +34,8 @@ def check_backend(temp: str) -> None:
     import server
     from agent.memory import Memory
 
+    import agent.tools as tools
+    tools.PROJECT_ROOT = os.path.realpath(temp)
     core._shared_memory = Memory(str(Path(temp) / "chroma_db"))
     headers = {"origin": server.CORS_ALLOWED_ORIGINS[0], "x-agent-token": server.WS_SHARED_TOKEN}
     with TestClient(server.app) as client:
@@ -36,11 +53,14 @@ def check_backend(temp: str) -> None:
             while True:
                 event = ws.receive_json()
                 assert event.get("request_id") == "integration-check", event
-                answer += str(event.get("content") or event.get("response") or "")
+                if event["type"] == "tool":
+                    raise RuntimeError("Unexpected tool for arithmetic")
+                if event["type"] == "text":
+                    answer += event["content"]
                 if event["type"] in {"done", "error", "needs_input"}:
                     break
-            assert event["type"] == "done" and "5" in answer, event
-            print("BACKEND_REPLY", answer.strip(), flush=True)
+            check_reply(answer, event)
+            print("BACKEND_REPLY", (answer or event["response"]).strip(), flush=True)
 
 
 def main() -> None:
@@ -49,7 +69,7 @@ def main() -> None:
     response.raise_for_status()
     installed = {item["name"] for item in response.json()["models"]}
     installed |= {name.removesuffix(":latest") for name in installed}
-    missing = {MODEL_SMART, OLLAMA_EMBED_MODEL} - installed
+    missing = {MODEL_FAST, MODEL_SMART, OLLAMA_EMBED_MODEL} - installed
     if missing:
         raise RuntimeError(f"Required Ollama models are missing: {sorted(missing)}")
 
@@ -64,16 +84,19 @@ def main() -> None:
 
     # The child process releases Chroma's mmap handles before Windows removes the database.
     with tempfile.TemporaryDirectory(prefix="my_ai_integration_") as temp:
-        subprocess.run([sys.executable, __file__, "--child", temp], check=True)
+        subprocess.run([sys.executable, __file__, "--child", temp], check=True, timeout=150)
     active = requests.get(base + "/api/ps", timeout=10).json()["models"]
     model = next((item for item in active if item["name"] == MODEL_SMART), None)
     if model is None:
         raise RuntimeError("Configured model was not loaded by the backend")
+    check_gpu(model)
     print("MODEL", model["name"], "GPU_BYTES", model.get("size_vram", 0), "TOTAL_BYTES", model["size"])
 
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-ra",
-                    "test_embeddings.py", "test_memory_workflow.py"],
-                   cwd=Path(__file__).resolve().parents[1], check=True)
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-ra", "-m", "ollama",
+                    "--ignore=test_ws.py", "--ignore=test_ws2.py", "--junitxml=" + str(Path.cwd() / "ollama-results.xml")],
+                   cwd=Path(__file__).resolve().parents[1], check=True, timeout=600)
+    from scripts.backend_ci import require_complete
+    require_complete("ollama-results.xml")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ def _ollama_available():
         return False
 
 
-pytestmark = pytest.mark.skipif(not _ollama_available(), reason="Ollama embeddings unavailable")
+pytestmark = [pytest.mark.ollama, pytest.mark.skipif(not _ollama_available(), reason="Ollama embeddings unavailable")]
 
 
 def test_natural_correction_replaces_matching_uses_fact(tmp_path):

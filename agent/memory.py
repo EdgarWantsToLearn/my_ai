@@ -49,9 +49,12 @@ def _with_current_sources(write):
         if not refs:
             return write(self, *args, **kwargs)
         with self._fact_lock:
-            row = self.knowledge.get(ids=[key[4:] for key in refs], include=["metadatas"])
-            current = {"ref_" + k: v.get("timestamp") for k, v in zip(row["ids"], row["metadatas"])}
-            if refs != current:
+            facts = [key[4:] for key in refs if not key.startswith("ref_doc_")]
+            current = self.document_refs() if len(facts) != len(refs) else {}
+            if facts:
+                row = self.knowledge.get(ids=facts, include=["metadatas"])
+                current.update({"ref_" + k: v.get("timestamp") for k, v in zip(row["ids"], row["metadatas"])})
+            if any(current.get(k) != v for k, v in refs.items()):
                 raise PublicInputError("Memory changed during this turn. Please retry.")
             return write(self, *args, **kwargs)
     return checked
@@ -94,6 +97,8 @@ def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
             refs = {k: v for k, v in (meta or {}).items() if k.startswith("ref_")}
             if (meta or {}).get("source") == "user_memory" and results.get("ids"):
                 refs["ref_" + results["ids"][0][i]] = meta.get("timestamp", "")
+            if (meta or {}).get("kind") == "versioned":
+                refs["ref_doc_" + meta["generation"]] = meta["generation"]
             kept.append((RetrievedText(doc, refs) if refs else doc, distance, meta))
     return ([v[0] for v in kept], [v[1] for v in kept], [v[2] for v in kept])
 
@@ -157,7 +162,19 @@ class Memory:
             else:
                 raise
 
+        from agent.documents import Documents
+        self.documents = Documents(persist_dir, self.knowledge, getattr(self.ef, "model_name", "all-MiniLM-L6-v2"))
         self.revision = 0
+        self.documents.lock = self._fact_lock
+        self.documents.invalidate = self._retire_document
+
+    def document_refs(self):
+        return {"ref_doc_" + row["generation"]: row["generation"]
+                for row in self.documents.active().values() if row.get("count")}
+
+    def _retire_document(self, generation):
+        self._invalidate_refs("doc_" + generation, generation)
+        self.revision += 1
 
     def _open_collection(self, name: str):
         """
@@ -360,9 +377,8 @@ class Memory:
     def search_knowledge(self, query: str, n: int = 3, session_id: str | None = None) -> list[str]:
         fetch = max(n, 8)
         try:
-            shared = self.knowledge.query(
+            shared = self.documents.query(
                 query_texts=[query], n_results=fetch,
-                where={"source": {"$ne": "summary"}},
                 include=["documents", "distances", "metadatas"],
             )
             scoped = None
@@ -567,8 +583,8 @@ class Memory:
           squared_L2 = 2 * (1 - cosine_similarity)
           threshold=0.10  →  cosine_similarity ≥ 0.95  (near-duplicate)
         """
-        results = self.knowledge.query(
-            query_texts=[text],
+        results = self.documents.query(
+            documents_only=True, query_texts=[text],
             n_results=1,
             include=["distances"],
         )
@@ -585,8 +601,8 @@ class Memory:
         """Batch variant of find_similar_chunk()."""
         if not texts:
             return []
-        results = self.knowledge.query(
-            query_texts=texts,
+        results = self.documents.query(
+            documents_only=True, query_texts=texts,
             n_results=1,
             include=["distances"],
         )

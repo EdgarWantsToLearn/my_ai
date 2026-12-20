@@ -29,8 +29,8 @@ AI_NAME = os.getenv("AI_NAME", "Gnosis")
 # MODEL_FAST  : used for _continue() calls between tool executions — mostly result parsing,
 #               not complex reasoning, so a faster/cheaper model is sufficient.
 # MODEL       : backward-compatible alias (used by _build_docx.py and any external callers).
-MODEL_SMART = os.getenv("MODEL_SMART", OLLAMA_MODEL_SMART if AI_PROVIDER == "ollama" else "claude-opus-4-6")
-MODEL_FAST  = os.getenv("MODEL_FAST", OLLAMA_MODEL_FAST if AI_PROVIDER == "ollama" else "claude-sonnet-4-20250514")
+MODEL_SMART = os.getenv("MODEL_SMART", OLLAMA_MODEL_SMART).strip()
+MODEL_FAST = os.getenv("MODEL_FAST", OLLAMA_MODEL_FAST).strip()
 MODEL       = MODEL_SMART
 RESPONSE_PROFILE = os.getenv("RESPONSE_PROFILE", "balanced").strip().lower()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "20m").strip()
@@ -70,10 +70,10 @@ SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN = int(
 AUTO_RUN_DANGEROUS_TOOLS = _env_bool("AUTO_RUN_DANGEROUS_TOOLS", False)
 
 # Server runtime security defaults.
-SERVER_HOST = os.getenv("SERVER_HOST", "0.0.0.0" if APP_ENV != "prod" else "127.0.0.1")
+SERVER_HOST = os.getenv("SERVER_HOST", "127.0.0.1")
 SERVER_PORT = int(os.getenv("SERVER_PORT", "8001"))
 SERVER_RELOAD = _env_bool("SERVER_RELOAD", APP_ENV != "prod")
-DEV_TRUST_ALL_ORIGINS = _env_bool("DEV_TRUST_ALL_ORIGINS", APP_ENV != "prod")
+
 
 # Restrict CORS to explicit origins (comma separated).
 CORS_ALLOWED_ORIGINS = _env_csv(
@@ -138,3 +138,50 @@ all memory or all prior sessions are inaccessible.
 """.format(name=AI_NAME)
 
 SYSTEM_PROMPT_FAST = SYSTEM_PROMPT
+
+
+def local_host(host):
+    return host.lower() in {"localhost", "127.0.0.1", "::1"}
+
+
+def validate_config():
+    from urllib.parse import urlsplit
+    import re
+
+    network = not local_host(SERVER_HOST)
+    if network and (len(WS_SHARED_TOKEN) < 32 or ALLOW_MISSING_ORIGIN or not CORS_ALLOWED_ORIGINS):
+        raise ValueError("Network mode requires a long WS_SHARED_TOKEN and explicit origins")
+    for origin in CORS_ALLOWED_ORIGINS:
+        parsed = urlsplit(origin)
+        if (parsed.scheme not in ({"https"} if network else {"http", "https"})
+                or not parsed.hostname or parsed.username is not None or parsed.port == 0
+                or "*" in origin or origin != f"{parsed.scheme}://{parsed.netloc}"):
+            raise ValueError("Invalid CORS_ALLOWED_ORIGINS")
+
+    if AI_PROVIDER != "ollama":
+        raise ValueError("AI_PROVIDER must be ollama")
+    endpoint = urlsplit(OLLAMA_BASE_URL)
+    if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname or
+            endpoint.username is not None or endpoint.query or endpoint.fragment or endpoint.port == 0):
+        raise ValueError("Invalid OLLAMA_BASE_URL")
+    for key, value in (("MODEL_SMART", MODEL_SMART), ("MODEL_FAST", MODEL_FAST),
+                       ("OLLAMA_EMBED_MODEL", OLLAMA_EMBED_MODEL)):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", value):
+            raise ValueError("Invalid " + key)
+    if RESPONSE_PROFILE not in {"balanced", "fast"}:
+        raise ValueError("Invalid RESPONSE_PROFILE")
+    if OLLAMA_OPTIONS["num_gpu"] < -1 or OLLAMA_OPTIONS["main_gpu"] < 0:
+        raise ValueError("Invalid Ollama GPU options")
+    if OLLAMA_OPTIONS["num_ctx"] <= RAG_SYSTEM_RESERVE + 512:
+        raise ValueError("OLLAMA_NUM_CTX too small for system and output reserves")
+    for budget, past, fetch, calls, steps in (
+        (RAG_TOTAL_BUDGET, RAG_MAX_PAST, RAG_FETCH_PAST, MAX_TOOL_CALLS, MAX_AUTONOMOUS_STEPS),
+        (RAG_TOTAL_BUDGET_FAST, RAG_MAX_PAST_FAST, RAG_FETCH_PAST_FAST, MAX_TOOL_CALLS_FAST, MAX_AUTONOMOUS_STEPS_FAST),
+    ):
+        if budget <= RAG_SYSTEM_RESERVE or not 0 <= past <= fetch or min(calls, steps) < 1:
+            raise ValueError("Invalid retrieval or task budget")
+    if SUMMARIZE_DROPPED_EXCHANGES_MAX_PER_TURN < 0 or not 1 <= SERVER_PORT <= 65535:
+        raise ValueError("Invalid summary limit or port")
+
+
+validate_config()

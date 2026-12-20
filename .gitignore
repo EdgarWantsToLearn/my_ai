@@ -23,3 +23,5 @@ venv/
 # OS files
 .DS_Store
 Thumbs.db
+/backend-results.xml
+/ollama-results.xml

@@ -244,6 +244,9 @@ def _streaming_api(*responses: ModelResponse):
 
 class AgentNarrationTestBase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        shared = patch("agent.core._shared_memory", None)
+        shared.start()
+        self.addCleanup(shared.stop)
         self.memory_patcher = patch("agent.core.Memory")
         MockMemory = self.memory_patcher.start()
         mock_mem = MagicMock()

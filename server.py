@@ -1,4 +1,4 @@
-﻿"""
+"""
 server.py â€” FastAPI WebSocket gateway for CodingAgent.
 
 Start with:
@@ -47,7 +47,8 @@ Messages are exchanged as JSON.
 """
 
 import asyncio
-from agent.runtime import trace, mark, gpu, deadline
+from agent.runtime import trace, mark
+from agent.task_execution import execute_turn
 from agent.memory import PublicInputError, MemoryUnavailableError
 import json
 import logging
@@ -57,7 +58,7 @@ import uuid
 import weakref
 import threading
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from hmac import compare_digest
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -66,9 +67,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from agent.core import CodingAgent
 from config import (
     ALLOW_MISSING_ORIGIN,
-    APP_ENV,
+    local_host,
     CORS_ALLOWED_ORIGINS,
-    DEV_TRUST_ALL_ORIGINS,
+
     MODEL_FAST,
     MODEL_SMART,
     OLLAMA_BASE_URL,
@@ -113,7 +114,7 @@ async def _warm_ollama():
             raise RuntimeError("Empty model probe")
 
 
-async def _probe():
+async def _probe(application=None):
     try:
         async with asyncio.timeout(45):
             await asyncio.to_thread(_warm_memory)
@@ -123,13 +124,16 @@ async def _probe():
     except Exception as exc:
         logger.warning("functional_probe_failed type=%s", type(exc).__name__)
         result = "failed"
-    app.state.probe = {"result": result, "checked_at": time.time()}
+    (application or app).state.probe = {"result": result, "checked_at": time.time()}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from agent.tools import TOOL_SCHEMAS, available_tool_schemas
+    enabled = {s["name"] for s in available_tool_schemas()}
+    app.state.disabled_tools = sorted(s["name"] for s in TOOL_SCHEMAS if s["name"] not in enabled)
     app.state.probe = {"result": "starting", "checked_at": None}
-    app.state.probe_task = asyncio.create_task(_probe())
+    app.state.probe_task = asyncio.create_task(_probe(app))
     encoder = asyncio.create_task(asyncio.to_thread(_warm_tiktoken))
     try:
         yield
@@ -208,28 +212,10 @@ def _decode_client_frame(raw: str) -> tuple[dict, str | None]:
     return frame, None
 
 
-def _origin_hostname(origin: str | None) -> str:
-    if not origin:
-        return ""
-    try:
-        return (urlparse(origin).hostname or "").lower()
-    except Exception:
-        return ""
-
-
-def _is_origin_allowed(origin: str | None, request_host: str | None) -> bool:
+def _is_origin_allowed(origin, request_host=None):
     if origin is None:
-        return ALLOW_MISSING_ORIGIN
-    if APP_ENV != "prod" and DEV_TRUST_ALL_ORIGINS:
-        return True
-    if origin in CORS_ALLOWED_ORIGINS:
-        return True
-
-    # Allow same host across ports (e.g. http://192.168.x.x:3000 -> ws://192.168.x.x:8001)
-    origin_host = _origin_hostname(origin)
-    req_host = (request_host or "").split(":", 1)[0].lower()
-    return bool(origin_host and req_host and origin_host == req_host)
-
+        return ALLOW_MISSING_ORIGIN and local_host(SERVER_HOST)
+    return origin in CORS_ALLOWED_ORIGINS
 
 
 # â”€â”€ Health check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -286,7 +272,8 @@ async def ready() -> JSONResponse:
             if time.time() - probe["checked_at"] >= ttl and app.state.probe_task.done():
                 app.state.probe_task = asyncio.create_task(_probe())
     return JSONResponse(status_code=200 if status == "ready" else 503,
-                        content={"status": status, "dependencies": state, "functional": probe})
+                        content={"status": status, "dependencies": state, "functional": probe,
+                                 "disabled_tools": getattr(app.state, "disabled_tools", [])})
 
 
 # â”€â”€ WebSocket endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -301,19 +288,22 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     origin = websocket.headers.get("origin")
     request_host = websocket.headers.get("host")
     if not _is_origin_allowed(origin, request_host):
-        logger.warning("ws_rejected origin=%s", origin)
+        logger.warning("ws_rejected invalid_origin")
         await websocket.close(code=1008, reason="Origin not allowed")
         return
 
     expected_token = WS_SHARED_TOKEN
-    supplied_token = websocket.headers.get("x-agent-token", "") or websocket.query_params.get("token", "")
-    if expected_token and supplied_token != expected_token:
-        logger.warning("ws_rejected invalid_token origin=%s", origin)
+    supplied_token = websocket.headers.get("x-agent-token", "")
+    network = not local_host(SERVER_HOST)
+    if (websocket.query_params.get("token") is not None
+            or (network and (websocket.scope.get("scheme") != "wss" or not expected_token))
+            or (expected_token and not compare_digest(supplied_token.encode(), expected_token.encode()))):
+        logger.warning("ws_rejected invalid_token_or_transport")
         await websocket.close(code=1008, reason="Invalid authentication token")
         return
 
     await websocket.accept()
-    logger.info("ws_connected origin=%s", origin)
+    logger.info("ws_connected")
     agent = await asyncio.to_thread(CodingAgent)
     needs_input: bool = False   # True while agent is paused via request_input
     paused_at = None
@@ -479,21 +469,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             async def run_agent() -> None:
                 nonlocal needs_input, queue_ms, request_status
                 try:
-                    deadline.set(received + _REQUEST_TIMEOUT_SECONDS)
-                    gpu.set(_gpu_semaphore())
-                    if needs_input:
-                        outcome = await agent.continue_with(
-                            user_text,
-                            on_tool_result=on_tool_result,
-                            on_text_chunk=on_text_chunk,
-                        )
-                    else:
-                        agent.operation_id = request_id
-                        outcome = await agent.run_task(
-                            user_text,
-                            on_tool_result=on_tool_result,
-                            on_text_chunk=on_text_chunk,
-                        )
+                    outcome = await execute_turn(
+                        agent, user_text, request_id, needs_input,
+                        received + _REQUEST_TIMEOUT_SECONDS, _gpu_semaphore(),
+                        on_tool_result=on_tool_result, on_text_chunk=on_text_chunk,
+                    )
 
                     if output_overflow:
                         request_status = "output_limit"
@@ -792,6 +772,3 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("server:app", host=SERVER_HOST, port=SERVER_PORT, reload=SERVER_RELOAD)
-
-
-

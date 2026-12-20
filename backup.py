@@ -11,6 +11,7 @@ Usage:
 import sys
 import os
 import shutil
+import time
 import sqlite3
 import uuid
 import hashlib
@@ -57,6 +58,7 @@ def _write_manifest(root: str) -> None:
 # ── Backup ─────────────────────────────────────────────────────────────────────
 
 def create_backup():
+    started = time.monotonic()
     if not os.path.exists(DB_PATH):
         console.print("[red]ERR[/red] No database found at data/chroma_db/")
         return
@@ -85,6 +87,7 @@ def create_backup():
     console.print(f"[green]OK[/green] Backup created: {backup_path}")
 
     _cleanup_old_backups()
+    return {"seconds": time.monotonic()-started, "bytes": sum(s for s, _ in _file_state(backup_path).values())}
 
 
 def _cleanup_old_backups():
@@ -169,21 +172,35 @@ def _validate_database(path: str) -> bool:
         if probe.returncode:
             return False
         return True
-    except (sqlite3.Error, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
         return False
 
 
 _CHROMA_PROBE = """
-import chromadb, sys
+import chromadb, sys, json, pathlib
 from chromadb.config import Settings
 client = chromadb.PersistentClient(path=sys.argv[1], settings=Settings(anonymized_telemetry=False))
-for collection in client.list_collections():
+collections = {c.name: c for c in client.list_collections()}
+versions = pathlib.Path(sys.argv[1]) / "document_versions.json"
+if versions.exists():
+    if not {"knowledge", "corrections", "conversations"} <= collections.keys():
+        raise ValueError("Missing Gnosis collection")
+    store = collections["knowledge"]
+    for source, record in json.loads(versions.read_text(encoding="utf-8")).items():
+        generation = record["generation"]
+        for start in range(0, record["count"], 500):
+            ids = [f"doc-{generation}-{i}" for i in range(start, min(record["count"], start+500))]
+            rows = store.get(ids=ids, include=["metadatas"])
+            if set(ids) != set(rows["ids"]) or any(m["source"] != source or m["generation"] != generation for m in rows["metadatas"]):
+                raise ValueError("Incomplete document version")
+for collection in collections.values():
     count = collection.count()
     if count:
         row = collection.get(limit=1, include=['embeddings'])
         vector = row['embeddings'][0]
         match = collection.query(query_embeddings=[vector], n_results=1)
-        assert match['ids'][0]
+        if not match['ids'][0]:
+            raise ValueError("Index query failed")
 """
 
 def restore_backup(index: int = 1):
@@ -210,7 +227,11 @@ def restore_backup(index: int = 1):
             os.remove(manifest_path)
         had_active = os.path.exists(DB_PATH)
         if had_active:
-            os.replace(DB_PATH, safety)
+            try:
+                os.replace(DB_PATH, safety)
+            except PermissionError:
+                console.print("[red]ERR[/red] Active database locked. Close the backend and retry.")
+                return False
         try:
             os.replace(staging, DB_PATH)
         except Exception:
@@ -239,7 +260,8 @@ def main():
 
     elif cmd == "restore":
         index = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-        restore_backup(index)
+        if not restore_backup(index):
+            sys.exit(1)
 
     else:
         console.print(

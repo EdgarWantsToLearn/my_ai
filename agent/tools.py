@@ -1065,36 +1065,9 @@ class SecurityManager:
         return None
 
     def _log_autonomous(self, tool_name: str, kwargs: dict) -> None:
-        """
-        Print an audit line when a DANGEROUS tool runs autonomously
-        (AUTO_RUN_DANGEROUS_TOOLS=True).  No user input is requested.
-        Held under _output_lock so concurrent calls from the thread pool
-        do not interleave their output lines.
-        """
-        separator = "─" * 60
+        """Never print arguments, file contents or diffs during automatic execution."""
         with self._output_lock:
-            print(f"\n[SecurityManager] AUTO executing DANGEROUS tool: '{tool_name}'")
-            print(separator)
-            if tool_name == "run_code":
-                lang = kwargs.get("language", "python")
-                code = kwargs.get("code", "")
-                print(f"Language : {lang}")
-                print(code)
-            elif tool_name == "write_file":
-                path    = kwargs.get("path", "")
-                content = kwargs.get("content", "")
-                print(f"  path  = {path}")
-                print(f"  bytes = {len(content.encode('utf-8'))}")
-                diff = _compute_diff(path, content)
-                print("Diff (unified):")
-                print(diff)
-            else:
-                for key, val in kwargs.items():
-                    preview = str(val)
-                    if len(preview) > 300:
-                        preview = preview[:300] + "…"
-                    print(f"  {key} = {preview}")
-            print(separator)
+            print("[SecurityManager] Automatic execution approved")
 
     def _confirm(self, tool_name: str, kwargs: dict) -> bool:
         """
