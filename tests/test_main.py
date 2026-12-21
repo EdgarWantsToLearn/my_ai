@@ -77,21 +77,14 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
     """
     Patches four external dependencies before each test:
 
-      agent.core.Memory                   — no ChromaDB / filesystem access
+      agent.core._get_shared_memory       — no ChromaDB / filesystem access
       agent.core.load_plan                — no data/active_plan.json access
       agent.core._call_with_retry         — no Anthropic API calls (AsyncMock)
       agent.core.security                 — no real tool execution
     """
 
     def setUp(self):
-        self.shared_memory_patcher = patch("agent.core._shared_memory", None)
-        self.shared_memory_patcher.start()
-
-        # ── Memory (ChromaDB) ──────────────────────────────────────────────────
-        self.memory_patcher = patch("agent.core.Memory")
-        MockMemory = self.memory_patcher.start()
         self.mock_memory = MagicMock()
-        MockMemory.return_value = self.mock_memory
         self.mock_memory.search_corrections.return_value = []
         self.mock_memory.search_knowledge.return_value = []
         self.mock_memory.search_conversations.return_value = []
@@ -121,11 +114,13 @@ class AgentTestBase(unittest.IsolatedAsyncioTestCase):
         self.security_patcher = patch("agent.core.security")
         self.mock_security = self.security_patcher.start()
 
-        self.agent = CodingAgent()
+        # A background warmup can populate the singleton after a reset.
+        # Isolate this agent without replacing the process-wide cache.
+        with patch("agent.core._get_shared_memory", return_value=self.mock_memory):
+            self.agent = CodingAgent()
+        self.assertIs(self.agent.memory, self.mock_memory)
 
     def tearDown(self):
-        self.shared_memory_patcher.stop()
-        self.memory_patcher.stop()
         self.plan_patcher.stop()
         self.api_patcher.stop()
         self.security_patcher.stop()
