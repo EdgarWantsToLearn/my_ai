@@ -29,11 +29,18 @@ from scripts.ws_probe import ClientDeadline, collect
 def metadata():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    commit = dirty = None
+    if (ROOT / ".git").exists():
+        try:
+            commit = git("rev-parse", "HEAD")
+            dirty = bool(git("status", "--porcelain"))
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            pass
     digest = sha256()
     for path in sorted([ROOT/"config.py", ROOT/"server.py", ROOT/"ingest.py",
                         *(ROOT/"agent").glob("*.py"), *(ROOT/"scripts").glob("*.py")]):
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + path.read_bytes())
-    return dict(commit=git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain")),
+    return dict(commit=commit, dirty=dirty,
                 backend_sha256=digest.hexdigest(), system=platform.system(), python=platform.python_version(),
                 model=config.MODEL_SMART, fast=config.MODEL_FAST, embeddings=config.OLLAMA_EMBED_MODEL,
                 options=config.OLLAMA_OPTIONS, profile=config.RESPONSE_PROFILE,

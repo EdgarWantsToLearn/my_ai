@@ -311,11 +311,13 @@ def run_code(code: str, language: str = "python") -> dict:
     except subprocess.TimeoutExpired:
         # Kill the lingering container before returning — the CLI process death
         # alone does not stop the container.
-        subprocess.run(["docker", "kill", container_name], capture_output=True)
-        return {
-            "success": False,
-            "output":  "Execution timed out (10s limit). Container was forcibly killed.",
-        }
+        try:
+            stopped = subprocess.run(["docker", "kill", container_name], capture_output=True,
+                                     timeout=5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            stopped = False
+        return {"success": False, "output": "Execution timed out. " + (
+            "Container killed." if stopped else "Container shutdown unconfirmed.")}
 
     except FileNotFoundError:
         return {

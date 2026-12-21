@@ -10,7 +10,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt
 from agent.core import CodingAgent
-from agent.tools import security
+from agent.task_execution import ConsoleTurns, input_event
 from agent.memory import Memory
 from config import AI_NAME, MAX_AUTONOMOUS_STEPS
 from ingest import ingest_file, ingest_url, _SUPPORTED_EXTS, _iter_supported_files
@@ -146,7 +146,15 @@ def _render_tool_result(tool_name: str, result: dict) -> None:
 
 
 async def main():
-    security.interactive_confirmation = True
+    from agent.core import close_http_client
+    try:
+        await console_session()
+    finally:
+        await close_http_client()
+
+
+async def console_session():
+    turns = ConsoleTurns()
     print_welcome()
     agent = CodingAgent()
 
@@ -175,6 +183,7 @@ async def main():
                 break
 
             if not pending_input:
+                pending_input = None
                 continue
 
             # Commands are only valid at the start of a fresh task.
@@ -217,18 +226,8 @@ async def main():
         # ── Execute ─────────────────────────────────────────────────────────────
         console.print(f"\n[bold cyan]{AI_NAME}[/bold cyan]")
         try:
-            if is_continuation:
-                outcome = await agent.continue_with(
-                    pending_input,
-                    on_tool_result=_render_tool_result,
-                    on_text_chunk=_stream_chunk,
-                )
-            else:
-                outcome = await agent.run_task(
-                    pending_input,
-                    on_tool_result=_render_tool_result,
-                    on_text_chunk=_stream_chunk,
-                )
+            outcome = await turns.submit(agent, pending_input, on_tool_result=_render_tool_result,
+                                         on_text_chunk=_stream_chunk)
 
             pending_input   = None   # consumed
             is_continuation = False
@@ -248,7 +247,7 @@ async def main():
                 # AI paused mid-task — show its question, then loop back to
                 # collect the answer without asking feedback or resetting state.
                 console.print(Panel(
-                    outcome.question,
+                    input_event(outcome, agent.operation_id)["question"],
                     title="[yellow]Agent needs clarification[/yellow]",
                     border_style="yellow",
                 ))

@@ -48,11 +48,13 @@ Messages are exchanged as JSON.
 
 import asyncio
 from agent.runtime import trace, mark, storage_call
-from agent.task_execution import execute_turn
+from agent.task_execution import execute_turn, input_event
 from agent.operations import Operation, CancelledOperation, current
 from agent.memory import PublicInputError, MemoryUnavailableError
 import json
 import logging
+import hashlib
+import secrets
 import re
 import time
 import uuid
@@ -184,6 +186,13 @@ _gpu_semaphores_lock = threading.Lock()
 _KNOWN_COMMANDS = frozenset({"reset", "correct", "memories", "edit_memory", "forget_memory", "operation_status", "stats", "interrupt"})
 
 logger = logging.getLogger("ai_agent.server")
+_log_key = secrets.token_bytes(32)
+
+
+def log_id(value):
+    """Correlate events within this process without retaining client IDs."""
+    return hashlib.blake2s(str(value).encode(), key=_log_key, digest_size=12).hexdigest()
+
 
 
 def _gpu_semaphore() -> asyncio.Semaphore:
@@ -410,10 +419,10 @@ async def _session(websocket: WebSocket) -> None:
             # â”€â”€ Parse incoming frame â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             raw, received = raw
             frame, frame_error = _decode_client_frame(raw)
-            logger.info("ws_received request_id=%s pending_ms=%.1f", frame["request_id"], (time.perf_counter()-received)*1000)
+            logger.info("ws_received request_id=%s pending_ms=%.1f", log_id(frame["request_id"]), (time.perf_counter()-received)*1000)
             request_id = frame["request_id"]
             if frame_error:
-                logger.warning("ws_request_rejected request_id=%s reason=invalid_frame", request_id)
+                logger.warning("ws_request_rejected request_id=%s reason=invalid_frame", log_id(request_id))
                 await websocket.send_text(json.dumps({"type": "error", "reason": "invalid_frame",
                                                       "message": frame_error, "request_id": request_id}))
                 continue
@@ -495,7 +504,7 @@ async def _session(websocket: WebSocket) -> None:
                 ):
                     if key in result:
                         msg[key] = result[key]
-                logger.info("ws_tool_result request_id=%s name=%s success=%s", request_id, name, msg["success"])
+                logger.info("ws_tool_result request_id=%s name=%s success=%s", log_id(request_id), name, msg["success"])
                 mark("tool_end", name=name, success=msg["success"])
                 enqueue_output(msg)
 
@@ -550,11 +559,7 @@ async def _session(websocket: WebSocket) -> None:
                             return
                         pending_operation = operation
                         needs_input = True
-                        await queue.put({
-                            "type": "needs_input",
-                            "question": outcome.question,
-                            "request_id": request_id,
-                        })
+                        await queue.put(input_event(outcome, request_id))
 
                     elif outcome.reason == "circuit_breaker":
                         request_status = "circuit_breaker"
@@ -771,7 +776,7 @@ async def _session(websocket: WebSocket) -> None:
                     else:
                         if len(_pending) >= _MAX_PENDING_FRAMES:
                             rejected, _ = _decode_client_frame(raw2)
-                            logger.warning("ws_request_rejected request_id=%s reason=overloaded", rejected["request_id"])
+                            logger.warning("ws_request_rejected request_id=%s reason=overloaded", log_id(rejected["request_id"]))
                             await websocket.send_text(json.dumps({"type": "error", "reason": "overloaded",
                                                                   "message": "Request queue is full.",
                                                                   "request_id": rejected["request_id"]}))
@@ -801,18 +806,18 @@ async def _session(websocket: WebSocket) -> None:
 
             if timed_out:
                 request_status = "timeout"
-                logger.warning("ws_request_timeout request_id=%s", request_id)
+                logger.warning("ws_request_timeout request_id=%s", log_id(request_id))
 
             timings = agent.get_last_timings() if not command and hasattr(agent, "get_last_timings") else {}
             queue_ms = record.get("gpu_wait_ms")
             mark("end", reason=request_status, retrieve_ms=timings.get("retrieve"), persist_ms=timings.get("persist"))
-            logger.info("ws_trace %s", json.dumps(record))
+            logger.info("ws_trace %s", json.dumps(dict(record, request_id=log_id(request_id))))
             trace.set(None)
             logger.info(
                 "ws_message_done request_id=%s status=%s elapsed_ms=%.1f queue_ms=%s route=%s generation_calls=%s "
                 "retrieve_ms=%s model_ms=%s tool_ms=%s retry_ms=%s persist_ms=%s "
                 "estimated_prompt_tokens=%s prompt_eval_count=%s truncated_messages=%s",
-                request_id, request_status,
+                log_id(request_id), request_status,
                 (time.perf_counter() - message_started) * 1000.0,
                 queue_ms, "resume" if timings.get("resume") else "model" if timings.get("generation_calls") else "direct",
                 timings.get("generation_calls", 0), timings.get("retrieve", 0),

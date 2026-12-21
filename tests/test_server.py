@@ -104,7 +104,7 @@ def test_queue_overload_rejects_new_request_without_dropping_oldest(caplog):
             assert any(event["type"] == "error" and event["request_id"] == "rejected"
                        and event["reason"] == "overloaded" for event in seen)
             assert any(event["type"] == "done" and event["request_id"] == "queued" for event in seen)
-    assert "request_id=rejected reason=overloaded" in caplog.text
+    assert f"request_id={server.log_id('rejected')} reason=overloaded"  in caplog.text
 
 
 def test_output_limit_is_terminal_and_connection_recovers():
@@ -133,7 +133,7 @@ def test_timeout_has_request_id_and_connection_recovers(caplog):
             ws.send_json({"message": "hello", "request_id": "fast-2"})
             frames = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
             assert frames[-1]["type"] == "done" and frames[-1]["request_id"] == "fast-2"
-    assert "ws_request_timeout request_id=slow-1" in caplog.text
+    assert f"ws_request_timeout request_id={server.log_id('slow-1')}"  in caplog.text
 
 
 def test_two_connections_do_not_generate_concurrently():

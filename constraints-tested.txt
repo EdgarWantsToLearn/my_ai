@@ -15,3 +15,5 @@ uvicorn==0.56.0
 httpx==0.29.0
 pytest==9.2.0
 ollama==0.6.5
+# Windows code integrity rejected the grpcio 1.86.0 native extension on the test host.
+grpcio==1.76.0 ; sys_platform == "win32" and python_version == "3.11"

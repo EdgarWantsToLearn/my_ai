@@ -61,7 +61,7 @@ def benchmark(root, memory):
         answer = "".join(e.get("content", "") for e, _ in events if e["type"] == "text") or end.get("response", "")
         assert end.get("reason") == "done" and expected in answer, (key, end, answer[:80])
         first = next(t for e, t in events if e.get("response") or e["type"] == "text" and e.get("content"))
-        return sent + first, sent + events[-1][1], traces[key].get("gpu_wait_ms", 0)
+        return sent + first, sent + events[-1][1], traces[server.log_id(key)].get("gpu_wait_ms", 0)
 
     memory.add_user_fact("Orion uses port 6281.")
     (root / "note.txt").write_text("5836")

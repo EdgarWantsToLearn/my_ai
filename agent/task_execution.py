@@ -67,3 +67,33 @@ async def execute_turn(agent, text, operation, resume, expires, semaphore, **cal
         current.reset(token)
         gpu.reset(gpu_token)
         deadline.reset(timeout_token)
+
+
+def input_event(outcome, request_id):
+    return dict(type="needs_input", question=outcome.question, request_id=request_id)
+
+
+class ConsoleTurns:
+    """Keep the operation across prompts, without a deadline while typing."""
+
+    def __init__(self):
+        self.pending = None
+        self.slot = asyncio.Semaphore(1)
+
+    async def submit(self, agent, message, *, timeout=120, **callbacks):
+        from time import perf_counter
+        from uuid import uuid4
+        from agent.operations import Operation
+        resume = self.pending is not None
+        operation = self.pending or Operation(uuid4().hex)
+        self.pending = None
+        try:
+            async with asyncio.timeout(timeout):
+                result = await execute_turn(agent, message, operation, resume,
+                                            perf_counter()+timeout, self.slot, **callbacks)
+        except BaseException:
+            agent.reset()
+            raise
+        if result.reason == "needs_input":
+            self.pending = operation
+        return result

@@ -86,3 +86,22 @@ renvoyé UNKNOWN selon la consigne explicite du client. Ce contrôle s'applique
 au premier tour sans contexte récupéré ni appel d'outil, avec une réponse de
 repli explicite en un seul mot. Il peut aussi écarter une réponse de culture
 générale lorsque la mémoire locale ne contient rien.
+
+## Conservation et purge hors ligne
+
+Les conversations et corrections persistent sans expiration automatique.
+Arrêter tous les processus qui utilisent la base. Sans --apply, clear_memory.py
+donne un aperçu sur une copie temporaire (prévoir la taille de la base en espace libre).
+Avec --nuclear, l'aperçu compte seulement les fichiers et octets.
+Après contrôle, python clear_memory.py --apply efface les conversations.
+--all --apply ajoute les corrections et les résumés sélectionnés, sans purger
+tous les documents ou faits. --nuclear --apply efface toute la base locale.
+Aucune de ces commandes ne purge les sauvegardes ni les journaux externes.
+
+Les cinq dernières sauvegardes gérées restent dans data/backups.
+Les copies de sécurité avant restauration et les bases isolées après incident
+nécessitent un examen manuel. Suivre [la reprise](RESTORE_RECOVERY.md).
+Une restauration peut réintroduire des données oubliées. Avant remise en service,
+réappliquer les oublis intervenus après la sauvegarde et vérifier leur absence.
+Les sorties console redirigées restent sous la responsabilité de l'opérateur.
+Limiter leur accès et les effacer après diagnostic. Les résumés CI expirent après 14 jours.

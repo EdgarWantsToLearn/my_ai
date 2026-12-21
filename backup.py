@@ -314,6 +314,7 @@ def main(argv=None):
             list_backups()
             return 0
         if args.command == "restore":
+            console.print("Warning: restoring can bring back forgotten facts and conversations.")
             ok = restore_backup(args.index)
         elif args.command == "recover":
             ok = recover()
