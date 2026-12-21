@@ -9,6 +9,8 @@ data/ingest_state/
 data/last_exchange.json
 data/chroma_db_before_restore*/
 data/chroma_db.restore-*/
+data/chroma_db.failed-*/
+data/chroma_db.restore-pending
 ingest_*.log
 
 # Third-party UI — has its own git repo
@@ -26,3 +28,7 @@ venv/
 Thumbs.db
 /backend-results.xml
 /ollama-results.xml
+.my_ai_txn_*/
+
+/backend-summary.json
+/quality-reports/

@@ -7,6 +7,8 @@ Three collections:
 """
 
 import hashlib
+from agent.operations import before_commit
+from agent.receipts import Receipts
 from functools import wraps
 import os
 import re
@@ -79,17 +81,30 @@ def _document_chunk_id(source: str, chunk_index: int) -> str:
     return "doc-" + hashlib.sha256(payload).hexdigest()
 
 
-def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
+def _relevant_results(query: str, results: dict, max_distance: float = 0.50, *, document_refs=None):
     """Use named anchors or shared topic words to exclude unrelated memories."""
     words = re.findall(r"\b[\w-]+\b", query)
     identifiers = {w.casefold() for w in words
                    if (any(c.isdigit() for c in w) or (w[:1].isupper() and len(w) > 3))
                    and w.casefold() not in _QUERY_WORDS}
     topic_words = {w.casefold() for w in words if len(w) >= 4 and w.casefold() not in _QUERY_WORDS}
+    # Adjacent proper names qualify one another. Keep separately named
+    # subjects independent when a question compares two entities.
+    compounds = []
+    for group in re.findall(r"\b[A-ZÀ-ÖØ-Þ][\w-]+(?:[ \t]+[A-ZÀ-ÖØ-Þ][\w-]+)+", query):
+        tokens = set(group.casefold().split()) - _QUERY_WORDS - {
+            "compare", "comparer", "give", "show", "tell", "donne", "affiche", "rappelle", "explain", "explique",
+        }
+        if len(tokens) > 1:
+            compounds.append(tokens)
     documents, distances, metadata = results["documents"][0], results["distances"][0], results["metadatas"][0]
+    versions = None
     kept = []
     for i, (doc, distance, meta) in enumerate(zip(documents, distances, metadata)):
         doc_words = {w.casefold() for w in re.findall(r"\b[\w-]+\b", doc)}
+        if any(group & doc_words and not group <= doc_words for group in compounds) and not any(
+                group <= doc_words for group in compounds):
+            continue
         if identifiers and not identifiers.intersection(doc_words):
             continue
         limit = max_distance if identifiers or topic_words.intersection(doc_words) else 0.30
@@ -99,6 +114,11 @@ def _relevant_results(query: str, results: dict, max_distance: float = 0.50):
                 refs["ref_" + results["ids"][0][i]] = meta.get("timestamp", "")
             if (meta or {}).get("kind") == "versioned":
                 refs["ref_doc_" + meta["generation"]] = meta["generation"]
+            if document_refs and any(k.startswith("ref_doc_") for k in refs):
+                if versions is None:
+                    versions = document_refs()
+                if any(versions.get(k) != v for k, v in refs.items() if k.startswith("ref_doc_")):
+                    continue
             kept.append((RetrievedText(doc, refs) if refs else doc, distance, meta))
     return ([v[0] for v in kept], [v[1] for v in kept], [v[2] for v in kept])
 
@@ -131,14 +151,17 @@ class Memory:
                 "chromadb is required to use Memory. Install project dependencies before running the agent."
             )
 
+        from agent.chroma_runtime import prepare_chroma, require_ready
+        require_ready(persist_dir)
+        prepare_chroma()
         self.client = chromadb.PersistentClient(
             path=persist_dir,
             settings=Settings(
                 is_persistent=True,
                 persist_directory=persist_dir,
-                chroma_query_request_timeout_seconds=300,
-                chroma_sysdb_request_timeout_seconds=300,
-                chroma_logservice_request_timeout_seconds=300,
+                chroma_query_request_timeout_seconds=30,
+                chroma_sysdb_request_timeout_seconds=30,
+                chroma_logservice_request_timeout_seconds=30,
             ),
         )
         if _OLLAMA_EF_AVAILABLE:
@@ -164,17 +187,19 @@ class Memory:
 
         from agent.documents import Documents
         self.documents = Documents(persist_dir, self.knowledge, getattr(self.ef, "model_name", "all-MiniLM-L6-v2"))
+        self.receipts = Receipts(persist_dir)
         self.revision = 0
         self.documents.lock = self._fact_lock
         self.documents.invalidate = self._retire_document
+        self.documents.recover()
 
     def document_refs(self):
         return {"ref_doc_" + row["generation"]: row["generation"]
                 for row in self.documents.active().values() if row.get("count")}
 
     def _retire_document(self, generation):
-        self._invalidate_refs("doc_" + generation, generation)
         self.revision += 1
+        self._invalidate_refs("doc_" + generation, generation)
 
     def _open_collection(self, name: str):
         """
@@ -207,13 +232,16 @@ class Memory:
 
     # ── Conversations ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _delete_linked(collection, where):
+        while ids := collection.get(where=where, limit=500, include=[])["ids"]:
+            collection.delete(ids=ids)
+            if collection.get(ids=ids, include=[])["ids"]:
+                raise MemoryUnavailableError("Source cleanup failed.")
+
     def _invalidate_refs(self, entry_id, timestamp):
         for collection in (self.conversations, self.knowledge, self.corrections):
-            ids = collection.get(where={"ref_" + entry_id: timestamp}, include=[])["ids"]
-            if ids:
-                collection.delete(ids=ids)
-                if collection.get(ids=ids, include=[])["ids"]:
-                    raise MemoryUnavailableError("Source cleanup failed.")
+            self._delete_linked(collection, {"ref_" + entry_id: timestamp})
 
     @_with_current_sources
     def save_exchange(self, user_msg: str, ai_msg: str, session_id: str = "default", fact_id: str | None = None, refs=None):
@@ -249,14 +277,21 @@ class Memory:
                 (self.corrections, {"scope": "session"}),
                 (self.knowledge, {"source": "summary"}),
             ):
-                rows = collection.get(where=where, include=["metadatas"])
-                expired = [key for key, meta in zip(rows["ids"], rows["metadatas"])
-                           if meta.get("session") and meta.get("timestamp")
-                           and datetime.fromisoformat(meta["timestamp"]) < cutoff]
-                count += len(expired)
-                if confirm:
-                    for offset in range(0, len(expired), 500):
-                        collection.delete(ids=expired[offset:offset+500])
+                offset = 0
+                while True:
+                    rows = collection.get(where=where, limit=500, offset=offset, include=["metadatas"])
+                    if not rows["ids"]:
+                        break
+                    expired = [key for key, meta in zip(rows["ids"], rows["metadatas"])
+                               if meta.get("session") and meta.get("timestamp")
+                               and datetime.fromisoformat(meta["timestamp"]) < cutoff]
+                    count += len(expired)
+                    offset += len(rows["ids"])
+                    if confirm and expired:
+                        collection.delete(ids=expired)
+                        if collection.get(ids=expired, include=[])["ids"]:
+                            raise MemoryUnavailableError("Private purge incomplete.")
+                        offset -= len(expired)
         return count
 
     def search_conversations(self, query: str, n: int = 3, session_id: str | None = None) -> list[str]:
@@ -272,7 +307,7 @@ class Memory:
             raise MemoryUnavailableError("Conversation search unavailable") from exc
         if not results["documents"]:
             return []
-        docs, distances, metadatas = _relevant_results(query, results)
+        docs, distances, metadatas = _relevant_results(query, results, document_refs=self.document_refs)
         return _rerank_by_recency(
             docs,
             distances,
@@ -316,6 +351,7 @@ class Memory:
                     raise PublicInputError("Operation already used.")
                 if doc == text:
                     return key
+            before_commit()
             self.knowledge.add(
                 documents=[text], ids=[entry_id],
                 metadatas=[{"source": "user_memory", "chunk": 0, "content_hash": "",
@@ -390,9 +426,24 @@ class Memory:
                 )
         except Exception as exc:
             raise MemoryUnavailableError("Knowledge search unavailable") from exc
-        docs, distances, metadatas = _relevant_results(query, shared)
+        docs, distances, metadatas = _relevant_results(query, shared, document_refs=self.document_refs)
+        # A dense neighborhood can push all named matches outside the top-k.
+        # Retry with a lexical filter, retaining the same visibility and distance gates.
+        if not docs:
+            names = list(dict.fromkeys(w for w in re.findall(r"\b[\w-]{4,}\b", query)
+                                       if w[0].isupper() and w.casefold() not in _QUERY_WORDS))
+            terms = [{"$contains": word} for word in names[:6]]
+            if terms:
+                try:
+                    matches = self.documents.query(
+                        query_texts=[query], n_results=fetch,
+                        where_document=terms[0] if len(terms) == 1 else {"$or": terms},
+                        include=["documents", "distances", "metadatas"])
+                except Exception as exc:
+                    raise MemoryUnavailableError("Named source search unavailable") from exc
+                docs, distances, metadatas = _relevant_results(query, matches, document_refs=self.document_refs)
         if scoped is not None:
-            private_docs, private_distances, private_meta = _relevant_results(query, scoped)
+            private_docs, private_distances, private_meta = _relevant_results(query, scoped, document_refs=self.document_refs)
             docs.extend(private_docs)
             distances.extend(private_distances)
             metadatas.extend(private_meta)
@@ -439,6 +490,7 @@ class Memory:
             if len(matches) > 1:
                 raise PublicInputError("Several project facts match this correction; specify the previous value more precisely.")
             entry_id, old, meta = matches[0]
+            before_commit()
             self._invalidate_refs(entry_id, meta["timestamp"])
             new_meta = dict(meta)
             new_meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
@@ -463,6 +515,7 @@ class Memory:
             if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
                 raise PublicInputError("Unknown project memory ID.")
             meta = dict(row["metadatas"][0])
+            before_commit()
             self._invalidate_refs(entry_id, meta["timestamp"])
             meta.update({"timestamp": datetime.now().isoformat(), "corrected": True})
             self.knowledge.update(ids=[entry_id], documents=[content.strip()], metadatas=[meta])
@@ -475,14 +528,11 @@ class Memory:
             row = self.knowledge.get(ids=[entry_id], include=["metadatas"])
             if not row["ids"] or row["metadatas"][0].get("source") != "user_memory":
                 return False
+            before_commit()
             self._invalidate_refs(entry_id, row["metadatas"][0]["timestamp"])
             # Keep the source until cleanup succeeds so a retry can finish it.
             for collection in (self.corrections, self.conversations):
-                linked = collection.get(where={"fact_id": entry_id})["ids"]
-                if linked:
-                    collection.delete(ids=linked)
-                    if collection.get(ids=linked)["ids"]:
-                        raise MemoryUnavailableError("Incomplete cleanup.")
+                self._delete_linked(collection, {"fact_id": entry_id})
             self.knowledge.delete(ids=[entry_id])
             if self.knowledge.get(ids=[entry_id])["ids"]:
                 raise MemoryUnavailableError("Deletion could not be verified.")
@@ -503,6 +553,7 @@ class Memory:
             f"Correct answer: {correct_answer}"
         )
         entry_id = str(uuid.uuid4())
+        before_commit()
         self.corrections.add(
             documents=[doc],
             ids=[entry_id],
@@ -538,8 +589,8 @@ class Memory:
         except Exception as exc:
             raise MemoryUnavailableError("Correction search unavailable") from exc
         # Keep only the newest correction for an identical original question.
-        docs, distances, metadatas = _relevant_results(query, results)
-        fact_docs, fact_distances, fact_metadatas = _relevant_results(query, corrected)
+        docs, distances, metadatas = _relevant_results(query, results, document_refs=self.document_refs)
+        fact_docs, fact_distances, fact_metadatas = _relevant_results(query, corrected, document_refs=self.document_refs)
         docs.extend(fact_docs)
         distances.extend(fact_distances)
         metadatas.extend(fact_metadatas)

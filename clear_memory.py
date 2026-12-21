@@ -25,41 +25,35 @@ def get_client():
     except ImportError:
         print("ERROR: chromadb is not installed. Run: pip install chromadb")
         sys.exit(1)
+    from agent.chroma_runtime import prepare_chroma, require_ready
+    require_ready(CHROMA_DIR)
+    prepare_chroma()
     return chromadb.PersistentClient(path=CHROMA_DIR)
 
 
-def clear_conversations(client):
-    col = client.get_or_create_collection("conversations")
-    count = col.count()
-    if count == 0:
-        print("  conversations — already empty, nothing to do.")
-        return
-    ids = col.get()["ids"]
-    col.delete(ids=ids)
-    print(f"  conversations — deleted {count} exchange(s). OK")
+def _clear(client, name, where=None, *, preview=False):
+    col = client.get_or_create_collection(name)
+    total = 0
+    while ids := col.get(where=where, include=[], limit=500, offset=total if preview else 0)["ids"]:
+        if not preview:
+            col.delete(ids=ids)
+            if col.get(ids=ids, include=[])["ids"]:
+                raise RuntimeError(f"Incomplete cleanup of {name}")
+        total += len(ids)
+    print(f"  {name} — {total} {'matched' if preview else 'deleted'}")
+    return total
 
 
-def clear_summaries(client):
-    """Delete only knowledge chunks that were auto-generated from conversations."""
-    col = client.get_or_create_collection("knowledge")
-    result = col.get(where={"source": {"$in": ["summary", "user_validated"]}})
-    ids = result["ids"]
-    if not ids:
-        print("  knowledge    — no summaries/feedback found, nothing to do.")
-        return
-    col.delete(ids=ids)
-    print(f"  knowledge    — deleted {len(ids)} summary/feedback chunk(s). OK")
+def clear_conversations(client, *, preview=False):
+    return _clear(client, "conversations", preview=preview)
 
 
-def clear_corrections(client):
-    col = client.get_or_create_collection("corrections")
-    count = col.count()
-    if count == 0:
-        print("  corrections  — already empty, nothing to do.")
-        return
-    ids = col.get()["ids"]
-    col.delete(ids=ids)
-    print(f"  corrections  — deleted {count} correction(s). OK")
+def clear_summaries(client, *, preview=False):
+    return _clear(client, "knowledge", {"source": {"$in": ["summary", "user_validated"]}}, preview=preview)
+
+
+def clear_corrections(client, *, preview=False):
+    return _clear(client, "corrections", preview=preview)
 
 
 def print_stats(client, label="Current memory"):
@@ -73,6 +67,8 @@ def print_stats(client, label="Current memory"):
 
 
 def main():
+    from agent.chroma_runtime import require_ready
+    require_ready(CHROMA_DIR)
     parser = argparse.ArgumentParser(description="Clear ChromaDB RAG memory.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -85,7 +81,10 @@ def main():
         action="store_true",
         help="Delete the entire data/chroma_db folder and start from scratch.",
     )
+    parser.add_argument("--preview", action="store_true", help="Count matches without deleting records.")
     args = parser.parse_args()
+    if args.preview and args.nuclear:
+        parser.error("--preview cannot be combined with --nuclear")
 
     if args.nuclear:
         if not os.path.exists(CHROMA_DIR):
@@ -103,10 +102,10 @@ def main():
     print_stats(client, "Before")
 
     print("\nClearing:")
-    clear_conversations(client)
+    clear_conversations(client, preview=args.preview)
     if args.all:
-        clear_summaries(client)
-        clear_corrections(client)
+        clear_summaries(client, preview=args.preview)
+        clear_corrections(client, preview=args.preview)
 
     print_stats(client, "After")
     print("\nDone. Restart the backend server so the in-memory cache is flushed.")

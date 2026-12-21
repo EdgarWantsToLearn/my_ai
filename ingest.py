@@ -111,42 +111,59 @@ def _json_ingest_payloads(path: str) -> list[str]:
 def _iter_json_ingest_payloads(path: str):
     """Stream top-level array records without loading the complete dataset."""
     with open(path, "r", encoding="utf-8-sig") as stream:
-        buffer = stream.read(65536)
-        first = buffer.lstrip()
-        if not first.startswith("["):
-            yield from _json_ingest_payloads(path)
-            return
-        position = len(buffer) - len(first) + 1
-        decoder = json.JSONDecoder()
-        while True:
+        buffer = ""
+        position = 0
+
+        def peek():
+            nonlocal buffer, position
             while True:
-                if position >= len(buffer):
-                    more = stream.read(65536)
-                    if not more:
-                        raise ValueError("Unclosed JSON array")
-                    buffer = buffer[position:] + more
+                if position == len(buffer):
+                    buffer = stream.read(65536)
                     position = 0
-                if buffer[position].isspace() or buffer[position] == ",":
-                    position += 1
-                    continue
-                break
-            if buffer[position] == "]":
-                return
+                    if not buffer:
+                        raise ValueError("Unexpected end of JSON")
+                if not buffer[position].isspace():
+                    return buffer[position]
+                position += 1
+
+        if peek() != "[":
+            if os.stat(path).st_size > _MAX_BUFFER:
+                raise ValueError("Use a JSON array for large imports")
+            stream.seek(0)
+            yield json.dumps(json.load(stream), indent=2, ensure_ascii=False)
+            return
+        position += 1
+        decoder = json.JSONDecoder()
+        first = True
+        while peek() != "]":
+            if not first:
+                if buffer[position] != ",":
+                    raise ValueError("Missing JSON separator")
+                position += 1
+                if peek() == "]":
+                    raise ValueError("Trailing JSON separator")
+            first = False
             while True:
                 try:
                     item, end = decoder.raw_decode(buffer, position)
-                    break
+                    # Numeric literals can straddle two input blocks.
+                    if end < len(buffer) and buffer[end] in ",] \r\n\t":
+                        break
                 except json.JSONDecodeError:
-                    more = stream.read(65536)
-                    if not more:
-                        raise
-                    buffer = buffer[position:] + more
-                    position = 0
+                    pass
+                if len(buffer) - position >= _MAX_BUFFER:
+                    raise ValueError("JSON record exceeds the reader limit")
+                more = stream.read(65536)
+                if not more:
+                    raise ValueError("Invalid or truncated JSON array")
+                buffer = buffer[position:] + more
+                position = 0
+            if len(buffer[position:end].encode("utf-8")) > _MAX_BUFFER:
+                raise ValueError("JSON record exceeds the reader limit")
             yield json.dumps(item, indent=2, ensure_ascii=False)
             position = end
-            if position > 65536:
-                buffer = buffer[position:]
-                position = 0
+        if buffer[position+1:].strip() or any(block.strip() for block in iter(lambda: stream.read(65536), "")):
+            raise ValueError("Unexpected content after JSON array")
 
 
 def _json_checkpoint_path(path: str) -> str:
@@ -456,15 +473,63 @@ def _report(label: str, added: int, skipped: int):
 
 # ── Ingest functions ───────────────────────────────────────────────────────────
 
+def source_id(path, versions=()):
+    """Resolve relative paths and Windows aliases without rewriting old keys."""
+    canonical = os.path.realpath(os.path.abspath(path))
+    matches = [old for old in versions if os.path.isabs(old)
+               and os.path.normcase(os.path.realpath(old)) == os.path.normcase(canonical)]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous legacy aliases. Review --preview-duplicates first.")
+    return matches[0] if matches else canonical
+
+
+def duplicate_preview(versions):
+    groups = {}
+    for key, row in versions.items():
+        if not row.get("count") or not os.path.isabs(key):
+            continue
+        path = os.path.normcase(source_id(key))
+        parent, name = os.path.split(path)
+        # Old folder reader sometimes prepended the relative folder twice.
+        if not os.path.exists(path):
+            parts = parent.split(os.sep)
+            for n in range(1, len(parts) // 2 + 1):
+                if parts[-n:] == parts[-2*n:-n]:
+                    path = os.path.join(os.sep.join(parts[:-n]), name)
+                    break
+        groups.setdefault(path, []).append(key)
+    return [keys for keys in groups.values() if len(keys) > 1]
+
+
+_MAX_BUFFER = 8 * 1024 * 1024
+
+
+def _fingerprint(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _publish(memory, source, chunks, previous=None, initial=None):
+    fingerprint = None
+    if initial:
+        initial, fingerprint = initial
+
     def validate():
+        if initial and _fingerprint(source) != fingerprint:
+            raise RuntimeError("Source content changed during ingestion")
         if initial and not os.path.samestat(initial, os.stat(source)):
             raise RuntimeError("Source replaced during ingestion")
         if initial and (initial.st_size, initial.st_mtime_ns) != (os.stat(source).st_size, os.stat(source).st_mtime_ns):
             raise RuntimeError("Source changed during ingestion")
     splitter = "sentence-512-64-v1" if _LI_SPLITTER_AVAILABLE else "words-500-100-v1"
-    count = memory.documents.publish(source, chunks, previous=previous, validate=validate, splitter=splitter)
-    _report(source, count, 0)
+    before = memory.documents.active().get(source)
+    count = memory.documents.publish(source, chunks, previous=previous, validate=validate, splitter=splitter, fingerprint=fingerprint)
+    if before == memory.documents.active().get(source):
+        console.print(f"UNCHANGED {source}")
+    elif not count:
+        console.print(f"EMPTY {source}")
+    else:
+        _report(source, count, 0)
     return True
 
 
@@ -475,7 +540,18 @@ def ingest_file(path: str, memory: Memory, *, previous=None):
 
     try:
         managed = isinstance(memory, Memory) and hasattr(memory, "documents")
+        if managed:
+            versions = memory.documents.active()
+            source_identity = source_id(path, versions)
+            if previous:
+                previous = source_id(previous, versions)
         initial = os.stat(path) if managed else None
+        if managed:
+            if ext != ".json" and initial.st_size > _MAX_BUFFER:
+                raise ValueError("File exceeds the in-memory reader limit (8 MiB). Split the file first.")
+            initial = initial, _fingerprint(path)
+        if managed and initial[0].st_size == 0:
+            return _publish(memory, source_identity, [], previous, initial)
         if ext == ".pdf":
             text = read_pdf(path)
         elif ext in (".txt", ".py", ".md"):
@@ -554,6 +630,8 @@ def ingest_file(path: str, memory: Memory, *, previous=None):
             return
 
         if managed:
+            if ext == ".pdf" and not text.strip():
+                raise ValueError("No extractable PDF text")
             return _publish(memory, source_identity, _chunk_text(text) if text.strip() else [], previous, initial)
         if not text.strip():
             console.print(f"[yellow]SKIP[/yellow] {name} (empty content)")
@@ -598,49 +676,24 @@ def ingest_url(url: str, memory: Memory):
 # ── Folder ingestion via LlamaIndex SimpleDirectoryReader ─────────────────────
 
 def _ingest_folder_with_reader(folder: str, memory: Memory):
-    """
-    Ingest a folder using the local readers + SentenceSplitter.
-    Files are read in parallel, then chunked and ingested source-by-source.
-    """
-    from collections import defaultdict
+    """Keep only one file and one directory listing in memory at a time."""
+    found = failures = 0
 
-    all_files = _iter_supported_files(folder, recursive=True)
-    if not all_files:
-        console.print(f"[yellow]No supported files found in {folder}[/yellow]")
-        return 0
+    def inaccessible(error):
+        nonlocal failures
+        failures += 1
+        console.print(f"ERR {error}")
 
-    docs = []
-    for path, text in _read_supported_files_parallel(all_files):
-        if not text.strip():
-            continue
-        docs.append(
-            _LIDocument(
-                text=text,
-                extra_info={
-                    "file_path": path,
-                    "file_name": os.path.relpath(path, folder),
-                },
-            )
-        )
-
-    if docs:
-        splitter = SentenceSplitter(chunk_size=512, chunk_overlap=64)
-        nodes = splitter.get_nodes_from_documents(docs)
-        by_source: dict[str, list[str]] = defaultdict(list)
-        for node in nodes:
-            src = node.metadata.get("file_path") or node.metadata.get("file_name") or "unknown"
-            if isinstance(memory, Memory):
-                src = os.path.realpath(src if os.path.isabs(src) else os.path.join(folder, src))
-            else:
-                src = os.path.relpath(src, folder) if os.path.isabs(src) else src
-            by_source[src].append(node.get_content())
-        for src, chunks in by_source.items():
-            if isinstance(memory, Memory) and hasattr(memory, "documents"):
-                _publish(memory, src, chunks)
-                continue
-            added, skipped = _ingest_chunks(chunks, source=src, memory=memory)
-            _report(src, added, skipped)
-    return 0
+    for base, dirs, names in os.walk(folder, onerror=inaccessible):
+        dirs.sort()
+        for name in sorted(names):
+            if os.path.splitext(name)[1].lower() in _SUPPORTED_EXTS:
+                found += 1
+                if not ingest_file(os.path.join(base, name), memory):
+                    failures += 1
+    if not found:
+        console.print(f"No supported files found in {folder}")
+    return failures
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -656,9 +709,17 @@ def main():
         sys.exit(1)
 
     target = sys.argv[1]
+    if target == "--preview-duplicates":
+        from pathlib import Path
+        manifest = Path(__file__).parent / "data/chroma_db/document_versions.json"
+        versions = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+        print(json.dumps(duplicate_preview(versions), ensure_ascii=False))
+        return
     memory = Memory()
     if target == "--remove-source" and len(sys.argv) == 3:
-        memory.documents.remove(os.path.abspath(sys.argv[2]))
+        source = source_id(sys.argv[2], memory.documents.active())
+        memory.documents.remove(source)
+        console.print(f"REMOVED {source}")
         return
     if target == "--move-source" and len(sys.argv) == 4:
         if not ingest_file(sys.argv[3], memory, previous=os.path.abspath(sys.argv[2])):
@@ -673,16 +734,7 @@ def main():
 
     # Folder
     elif os.path.isdir(target):
-        if _LI_READER_AVAILABLE:
-            failures += _ingest_folder_with_reader(target, memory)
-        else:
-            files = _iter_supported_files(target, recursive=True)
-            if not files:
-                console.print(f"[yellow]No supported files found in {target}[/yellow]")
-                return
-            for path in sorted(files):
-                if not ingest_file(path, memory):
-                    failures += 1
+        failures += _ingest_folder_with_reader(target, memory)
 
     # Single file
     elif os.path.isfile(target):

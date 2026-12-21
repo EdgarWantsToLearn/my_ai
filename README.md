@@ -64,7 +64,7 @@ Le second contrôle vérifie la réponse exacte, la présence d’au moins 95 % 
 
 - [Backend](agent/) et [serveur](server.py)
 - [Tests Python](tests/), [protocole de validation](docs/BACKEND_TESTING.md) et [scripts](scripts/)
-- [Ingestion et restauration](docs/DOCUMENT_INGESTION.md)
+- [Ingestion](docs/DOCUMENT_INGESTION.md) et [restauration après incident](docs/RESTORE_RECOVERY.md)
 - [Portée de la mémoire](docs/MEMORY_POLICY.md), [maintenance](docs/MEMORY_MAINTENANCE.md) et [validation](docs/MEMORY_VALIDATION.md)
 - [Feuille de route du backend](docs/BACKEND_AUDIT_ROADMAP.md) et [plan mémoire](docs/MEMORY_IMPROVEMENT_PLAN.md)
 - [Interface](web-ui/) et [licence](LICENSE)

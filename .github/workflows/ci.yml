@@ -44,7 +44,8 @@ jobs:
         if: always()
         with:
           name: backend-${{ matrix.os }}-${{ matrix.group }}
-          path: backend-results.xml
+          path: backend-summary.json
+          retention-days: 14
 
   frontend:
     runs-on: ubuntu-latest

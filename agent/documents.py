@@ -27,9 +27,27 @@ class Documents:
         self.lock = threading.RLock()
         self.invalidate = None
 
-    def _retire(self, row):
-        if self.invalidate and row and row.get("count"):
-            self.invalidate(row["generation"])
+    def _switch(self, versions, source, replacement):
+        old = versions.get(source, {})
+        replacement["cleanup"] = old.get("generation") if old.get("count") else None
+        versions[source] = replacement
+
+    def _finish_cleanup(self, versions):
+        dirty = False
+        for source, row in versions.items():
+            if "cleanup" not in row:
+                continue
+            if row["cleanup"] and self.invalidate:
+                self.invalidate(row["cleanup"])
+            self._clean(source, row["generation"] if row["count"] else None)
+            del row["cleanup"]
+            dirty = True
+        if dirty:
+            self._commit(versions)
+
+    def recover(self):
+        with _writer, self.lock, _visibility:
+            self._finish_cleanup(self.active())
 
     def active(self):
         try:
@@ -75,16 +93,18 @@ class Documents:
             if source not in versions:
                 raise ValueError("Unknown indexed source")
             # Tombstone hides legacy rows too if cleanup is interrupted.
-            self._retire(versions[source])
-            versions[source] = {"generation": "removed", "count": 0}
+            self._finish_cleanup(versions)
+            self._switch(versions, source, dict(generation="removed", count=0))
             self._commit(versions)
-            self._clean(source)
+            self._finish_cleanup(versions)
 
-    def publish(self, source, chunks, *, previous=None, validate=None, splitter="pre-split-v1"):
+    def publish(self, source, chunks, *, previous=None, validate=None, fingerprint=None, splitter="pre-split-v1"):
         if source in {"user_memory", "user_validated", "summary"}:
             raise ValueError("Reserved source")
         with _writer:
             versions = self.active()
+            with self.lock, _visibility:
+                self._finish_cleanup(versions)
             metric = self.collection.configuration["hnsw"]["space"]
             profile = dict(model=self.model, metric=metric, splitter=splitter)
             for row in versions.values():
@@ -92,6 +112,11 @@ class Documents:
                     raise ValueError("Embedding model changed. Rebuild on an isolated copy.")
             if previous and (previous not in versions or previous == source or source in versions):
                 raise ValueError("Invalid source move")
+            active = versions.get(source, {})
+            compatible = all(active.get(k) == v for k, v in profile.items())
+            if not previous and compatible and fingerprint and fingerprint == active.get("fingerprint"):
+                validate()
+                return active["count"]
             # Keep staging separate from the published generation even after a crash.
             identity = json.dumps([source, profile], sort_keys=True).encode()
             pending = self.path.with_name("pending-" + hashlib.sha256(identity).hexdigest())
@@ -110,7 +135,18 @@ class Documents:
                                  timestamp=datetime.now().isoformat(), chunk=i) for i in indices]
                 cached = self.collection.get(ids=ids, include=["documents"])
                 if dict(zip(cached["ids"], cached["documents"])) != dict(zip(ids, batch)):
-                    self.collection.upsert(ids=ids, documents=batch, metadatas=metadata)
+                    reusable = {}
+                    if compatible and active.get("count"):
+                        old_ids = [f"doc-{active['generation']}-{i}" for i in indices]
+                        old = self.collection.get(ids=old_ids, include=["documents", "embeddings"])
+                        reusable = dict(zip(old["documents"], old["embeddings"]))
+                    for reuse in (True, False):
+                        selected = [i for i, text in enumerate(batch) if (text in reusable) == reuse]
+                        if selected:
+                            vectors = {"embeddings": [reusable[batch[i]] for i in selected]} if reuse else {}
+                            self.collection.upsert(ids=[ids[i] for i in selected],
+                                                   documents=[batch[i] for i in selected],
+                                                   metadatas=[metadata[i] for i in selected], **vectors)
                 rows = self.collection.get(ids=ids, include=["documents"])
                 if dict(zip(rows["ids"], rows["documents"])) != dict(zip(ids, batch)):
                     raise RuntimeError("Document verification failed")
@@ -129,16 +165,18 @@ class Documents:
             with self.lock, _visibility:
                 signature = digest.hexdigest()
                 if not previous and versions.get(source, {}).get("digest") == signature:
+                    if fingerprint and active.get("fingerprint") != fingerprint:
+                        active["fingerprint"] = fingerprint
+                        self._commit(versions)
                     self._clean(source, versions[source]["generation"])
                     pending.unlink(missing_ok=True)
                     return count
-                self._retire(versions.get(previous or source))
-                versions[source] = dict(**profile, generation=generation, count=count, digest=signature)
+                self._switch(versions, source, dict(**profile, generation=generation,
+                                                    count=count, digest=signature, fingerprint=fingerprint))
                 if previous:
-                    versions[previous] = dict(generation="removed", count=0)
+                    self._switch(versions, previous, dict(generation="removed", count=0))
+                # Visibility and the list of remaining work change atomically.
                 self._commit(versions)
+                self._finish_cleanup(versions)
                 pending.unlink(missing_ok=True)
-                self._clean(source, generation)
-                if previous:
-                    self._clean(previous)
             return count

@@ -110,8 +110,8 @@ _PROTECTED_FILES: frozenset[str] = frozenset({
 _PLAN_FILE: str = os.path.join(PROJECT_ROOT, "data", "active_plan.json")
 _PRIVATE_PATH_PARTS = frozenset({".git", ".venv", "venv", ".claude", "data", "backups"})
 _MAX_READ_BYTES = 16 * 1024
-_file_locks: dict[str, threading.Lock] = {}
-_file_locks_guard = threading.Lock()
+from agent import file_transaction as transaction
+from agent.operations import current as current_operation
 _approval_context = threading.local()
 
 
@@ -131,7 +131,7 @@ def _safe_path(raw_path: str) -> str | None:
     norm_root     = os.path.normcase(PROJECT_ROOT)
     if norm_resolved.startswith(norm_root + os.sep) or norm_resolved == norm_root:
         parts = os.path.relpath(resolved, PROJECT_ROOT).replace("\\", "/").split("/")
-        if any(part.casefold() in _PRIVATE_PATH_PARTS or part.casefold().startswith(".env") for part in parts):
+        if any(part.casefold() in _PRIVATE_PATH_PARTS or part.casefold().startswith((".env", ".my_ai_txn_")) for part in parts):
             return None
         return resolved
     return None
@@ -365,15 +365,17 @@ def read_file(path: str, start="", end="", search="") -> dict:
             ),
         }
     try:
-        if start or end or search:
-            return _slice(safe, start, end, search)[1]
-        if os.path.getsize(safe) > _MAX_READ_BYTES:
-            return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
-        with open(safe, "r", encoding="utf-8") as f:
-            content = f.read(_MAX_READ_BYTES + 1)
-        if len(content.encode("utf-8")) > _MAX_READ_BYTES:
-            return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
-        return {"success": True, "content": content}
+        with transaction.lock:
+            transaction.recover(safe)
+            if start or end or search:
+                return _slice(safe, start, end, search)[1]
+            if os.path.getsize(safe) > _MAX_READ_BYTES:
+                return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
+            with open(safe, "r", encoding="utf-8") as f:
+                content = f.read(_MAX_READ_BYTES + 1)
+            if len(content.encode("utf-8")) > _MAX_READ_BYTES:
+                return {"success": False, "content": "File too large to read completely (16 KiB limit)."}
+            return {"success": True, "content": content}
     except FileNotFoundError:
         return {"success": False, "content": f"File not found: {safe}"}
     except Exception as e:
@@ -415,14 +417,6 @@ def _compute_diff(path: str, new_content: str, max_lines: int = 60) -> str:
     return "".join(diff_lines)
 
 
-def _version(path):
-    try:
-        with open(path, "rb") as stream:
-            return hashlib.file_digest(stream, "sha256").digest()
-    except FileNotFoundError:
-        return None
-
-
 def write_file(path: str, content: str) -> dict:
     """
     Write content to a file inside PROJECT_ROOT (sandboxed).
@@ -451,54 +445,26 @@ def write_file(path: str, content: str) -> dict:
             ),
         }
 
-    with _file_locks_guard:
-        lock = _file_locks.setdefault(os.path.normcase(safe), threading.Lock())
-    bak_path = None
-    temp_paths: list[str] = []
     try:
-        with lock:
+        with transaction.lock:
             grant = getattr(_approval_context, "grant", None)
-            if grant and grant["version"] != (safe, _version(safe)):
-                return {"success": False, "error": "File changed. Read again and request new approval."}
-            os.makedirs(os.path.dirname(safe), exist_ok=True)
+            data = content.encode("utf-8")
+            op = current_operation.get()
+            receipts = getattr(op, "receipts", None)
 
-            if os.path.isfile(safe):
-                bak_path = safe + ".bak"
-                with tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(safe),
-                                                 prefix=".my_ai_backup_", delete=False) as dst:
-                    temp_paths.append(dst.name)
-                    with open(safe, "rb") as src:
-                        while chunk := src.read(65536):
-                            dst.write(chunk)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-                os.replace(temp_paths[-1], bak_path)
-                temp_paths.pop()
+            def publish():
+                return transaction.publish(safe, data, grant)
 
-            with tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(safe),
-                                             prefix=".my_ai_write_", delete=False) as dst:
-                temp_paths.append(dst.name)
-                dst.write(content.encode("utf-8"))
-                dst.flush()
-                os.fsync(dst.fileno())
-            grant = getattr(_approval_context, "grant", None)
-            if grant is not None:
-                with grant["commit_lock"]:
-                    if grant["cancelled"].is_set() or time.monotonic() > grant["expires"]:
-                        return {"success": False, "error": "Tool approval expired or was cancelled before commit."}
-                    if grant["version"] != (safe, _version(safe)):
-                        return {"success": False, "error": "File changed during write."}
-                    os.replace(temp_paths[-1], safe)
+            if receipts is None:
+                info = publish()
             else:
-                os.replace(temp_paths[-1], safe)
-            temp_paths.pop()
-            expected_digest = hashlib.sha256(content.encode("utf-8")).digest()
-            actual_digest = hashlib.sha256()
-            with open(safe, "rb") as written:
-                while chunk := written.read(65536):
-                    actual_digest.update(chunk)
-            if actual_digest.digest() != expected_digest:
-                raise OSError("Written file verification failed.")
+                transaction.recover(safe)
+                info, replay = receipts.perform("write_file", [os.path.normcase(safe), content],
+                                                publish, lambda value: value)
+                if replay and (transaction.digest(safe) != hashlib.sha256(data).hexdigest() or
+                               (info["backup_created"] and transaction.digest(safe + ".bak") != info["backup_digest"])):
+                    raise OSError("Previously committed file or backup has changed. No write repeated.")
+            bak_path = safe + ".bak" if info["backup_created"] else None
 
         result = {
             "success": True,
@@ -514,13 +480,9 @@ def write_file(path: str, content: str) -> dict:
         return result
 
     except Exception as e:
+        if current_operation.get():
+            current_operation.get().finish("failed")
         return {"success": False, "error": str(e)}
-    finally:
-        for temp_path in temp_paths:
-            try:
-                os.unlink(temp_path)
-            except FileNotFoundError:
-                pass
 
 
 def list_files(directory: str = ".") -> dict:
@@ -980,9 +942,23 @@ class SecurityManager:
         else:
             detail = repr(kwargs)
         version = None
+        sources = {}
         if tool_name == "write_file":
+            for source, evidence in kwargs.pop("_sources", {}).items():
+                if not source or _safe_path(source) != source:
+                    return {"success": False, "error": "Invalid source path."}
+                with transaction.lock:
+                    transaction.recover(source)
+                    digest = transaction.digest(source)
+                    if isinstance(evidence, dict):
+                        valid = digest == evidence.get("version")
+                    else:
+                        valid = read_file(source) == {"success": True, "content": evidence}
+                    if not valid or not digest:
+                        return {"success": False, "error": "Source changed since reading."}
+                    sources[source] = digest
             safe = _safe_path(kwargs["path"])
-            version = (safe, _version(safe))
+            version = transaction.snapshot(safe)
             section = kwargs.pop("_section", None)
             if section:
                 lines, current = _slice(safe, section["start"], section["end"], "")
@@ -1002,7 +978,7 @@ class SecurityManager:
             if "_original" in kwargs and read_file(safe).get("content") != kwargs.pop("_original"):
                 return {"success": False, "error": "File changed since reading."}
         ticket = uuid.uuid4().hex
-        grant = {"session": session_id, "tool": tool_name, "args": deepcopy(kwargs), "version": version,
+        grant = {"sources": sources, "session": session_id, "tool": tool_name, "args": deepcopy(kwargs), "version": version,
                  "expires": time.monotonic() + 120.0, "cancelled": threading.Event(),
                  "commit_lock": threading.Lock(), "state": "pending"}
         with self._approval_lock:

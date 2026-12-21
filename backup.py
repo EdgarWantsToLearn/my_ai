@@ -9,6 +9,9 @@ Usage:
 """
 
 import sys
+import re
+import argparse
+from agent.chroma_runtime import require_ready
 import os
 import shutil
 import time
@@ -58,16 +61,18 @@ def _write_manifest(root: str) -> None:
 # ── Backup ─────────────────────────────────────────────────────────────────────
 
 def create_backup():
+    require_ready(DB_PATH)
     started = time.monotonic()
     if not os.path.exists(DB_PATH):
         console.print("[red]ERR[/red] No database found at data/chroma_db/")
-        return
+        return False
 
     os.makedirs(BACKUP_DIR, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     backup_path = os.path.join(BACKUP_DIR, f"backup_{timestamp}")
 
+    _check_space(DB_PATH, BACKUP_DIR)
     staging = backup_path + ".staging-" + uuid.uuid4().hex
     try:
         before = _file_state(DB_PATH)
@@ -167,8 +172,8 @@ def _validate_database(path: str) -> bool:
             if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 return False
             connection.execute("SELECT 1 FROM collections LIMIT 1").fetchall()
-        probe = subprocess.run([sys.executable, "-c", _CHROMA_PROBE, path],
-                               capture_output=True, timeout=45)
+        probe = subprocess.run([sys.executable, "-m", "agent.restore_probe", os.path.abspath(path)],
+                               capture_output=True, timeout=45, cwd=os.path.dirname(os.path.abspath(__file__)))
         if probe.returncode:
             return False
         return True
@@ -176,34 +181,69 @@ def _validate_database(path: str) -> bool:
         return False
 
 
-_CHROMA_PROBE = """
-import chromadb, sys, json, pathlib
-from chromadb.config import Settings
-client = chromadb.PersistentClient(path=sys.argv[1], settings=Settings(anonymized_telemetry=False))
-collections = {c.name: c for c in client.list_collections()}
-versions = pathlib.Path(sys.argv[1]) / "document_versions.json"
-if versions.exists():
-    if not {"knowledge", "corrections", "conversations"} <= collections.keys():
-        raise ValueError("Missing Gnosis collection")
-    store = collections["knowledge"]
-    for source, record in json.loads(versions.read_text(encoding="utf-8")).items():
-        generation = record["generation"]
-        for start in range(0, record["count"], 500):
-            ids = [f"doc-{generation}-{i}" for i in range(start, min(record["count"], start+500))]
-            rows = store.get(ids=ids, include=["metadatas"])
-            if set(ids) != set(rows["ids"]) or any(m["source"] != source or m["generation"] != generation for m in rows["metadatas"]):
-                raise ValueError("Incomplete document version")
-for collection in collections.values():
-    count = collection.count()
-    if count:
-        row = collection.get(limit=1, include=['embeddings'])
-        vector = row['embeddings'][0]
-        match = collection.query(query_embeddings=[vector], n_results=1)
-        if not match['ids'][0]:
-            raise ValueError("Index query failed")
-"""
+def _check_space(source, destination):
+    required = sum(size for size, _ in _file_state(source).values())
+    if shutil.disk_usage(destination).free < required:
+        raise OSError("Insufficient space for database copy")
+
+
+def _journal():
+    return DB_PATH + ".restore-pending"
+
+
+def _begin_switch(token, had_active):
+    # Exclusive creation also prevents two restores from starting a switch.
+    stream = open(_journal(), "x", encoding="ascii")
+    try:
+        with stream:
+            json.dump({"token": token, "had_active": had_active}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError:
+        os.remove(_journal())
+        raise
+
+
+def recover():
+    """Offline only. An unfinished switch always prefers the previous database."""
+    if not os.path.exists(_journal()):
+        console.print("No pending restore.")
+        return True
+    with open(_journal(), encoding="ascii") as stream:
+        state = json.load(stream)
+    token, previous = state["token"], state["had_active"]
+    if not re.fullmatch(r"[0-9]{8}_[0-9]{6}_[a-f0-9]{32}", token) or type(previous) is not bool:
+        raise ValueError("Invalid restore journal. Preserve all copies for manual review.")
+    safety = DB_PATH + "_before_restore_" + token
+    if previous and os.path.exists(safety):
+        _rollback(safety, True)
+    elif not previous and not os.path.exists(DB_PATH):
+        staging = DB_PATH + ".restore-" + token
+        if not _validate_database(staging):
+            raise RuntimeError("No previous database or valid staged copy. Preserve the journal.")
+        os.replace(staging, DB_PATH)
+        if not _validate_database(DB_PATH):
+            raise RuntimeError("Recovered database failed final verification.")
+    elif not _validate_database(DB_PATH):
+        raise RuntimeError("No verified active database. Keep backend stopped and inspect copies.")
+    os.remove(_journal())
+    return True
+
+
+def _rollback(safety, had_active):
+    if os.path.exists(DB_PATH):
+        failed = DB_PATH + ".failed-" + uuid.uuid4().hex
+        os.replace(DB_PATH, failed)
+        console.print(f"Rejected database retained at {failed}")
+    if had_active:
+        os.replace(safety, DB_PATH)
+        if not _validate_database(DB_PATH):
+            raise RuntimeError("Previous database reinstated but unreadable. Keep backend stopped.")
+        console.print("Previous database reopened and verified.")
+
 
 def restore_backup(index: int = 1):
+    require_ready(DB_PATH)
     backups = _list_backups()
     if not backups:
         console.print("[red]ERR[/red] No backups found.")
@@ -215,29 +255,42 @@ def restore_backup(index: int = 1):
 
     backup_path = backups[index - 1]
 
-    staging = DB_PATH + ".restore-" + uuid.uuid4().hex
-    safety = DB_PATH + "_before_restore_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
+    _check_space(backup_path, os.path.dirname(os.path.abspath(DB_PATH)))
+    token = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex
+    staging = DB_PATH + ".restore-" + token
+    safety = DB_PATH + "_before_restore_" + token
     try:
         shutil.copytree(backup_path, staging)
         if not _validate_database(staging):
-            console.print("[red]ERR[/red] Backup validation failed; active database was preserved.")
+            console.print("[red]ERR[/red] Backup validation failed. Active database preserved.")
             return False
         manifest_path = os.path.join(staging, _MANIFEST)
         if os.path.exists(manifest_path):
             os.remove(manifest_path)
         had_active = os.path.exists(DB_PATH)
+        _begin_switch(token, had_active)
         if had_active:
             try:
                 os.replace(DB_PATH, safety)
-            except PermissionError:
-                console.print("[red]ERR[/red] Active database locked. Close the backend and retry.")
-                return False
+            except OSError as exc:
+                os.remove(_journal())
+                if isinstance(exc, PermissionError):
+                    console.print("[red]ERR[/red] Active database locked. Close the backend and retry.")
+                    return False
+                raise
         try:
             os.replace(staging, DB_PATH)
+            valid = _validate_database(DB_PATH)
         except Exception:
-            if had_active:
-                os.replace(safety, DB_PATH)
+            _rollback(safety, had_active)
+            os.remove(_journal())
             raise
+        if not valid:
+            _rollback(safety, had_active)
+            os.remove(_journal())
+            console.print("[red]ERR[/red] Final database verification failed.")
+            return False
+        os.remove(_journal())
     finally:
         if os.path.exists(staging):
             shutil.rmtree(staging, ignore_errors=True)
@@ -249,29 +302,28 @@ def restore_backup(index: int = 1):
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
-def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "backup"
-
-    if cmd == "backup" or cmd == "":
-        create_backup()
-
-    elif cmd == "list":
-        list_backups()
-
-    elif cmd == "restore":
-        index = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-        if not restore_backup(index):
-            sys.exit(1)
-
-    else:
-        console.print(
-            "[yellow]Usage:[/yellow]\n"
-            "  python backup.py            create a backup\n"
-            "  python backup.py list       list all backups\n"
-            "  python backup.py restore    restore latest\n"
-            "  python backup.py restore 2  restore backup #2"
-        )
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Offline Chroma maintenance")
+    commands = parser.add_subparsers(dest="command")
+    for name in ("backup", "list", "recover"):
+        commands.add_parser(name)
+    commands.add_parser("restore").add_argument("index", type=int, nargs="?", default=1)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "list":
+            list_backups()
+            return 0
+        if args.command == "restore":
+            ok = restore_backup(args.index)
+        elif args.command == "recover":
+            ok = recover()
+        else:
+            ok = create_backup()
+        return 0 if ok else 1
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, shutil.Error) as exc:
+        console.print(f"Maintenance failed ({type(exc).__name__}): {exc}", markup=False)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

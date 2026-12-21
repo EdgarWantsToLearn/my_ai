@@ -36,9 +36,10 @@ def percentile(values, fraction):
 def exchange(ws, prompt, request_id):
     started = time.perf_counter()
     ws.send_json({"message": prompt, "request_id": request_id})
+    sent = time.perf_counter() - started
     answer, tools = "", []
-    while True:
-        event = ws.receive_json()
+    from scripts.ws_probe import collect
+    for event, elapsed in collect(ws, [request_id], barrier=True):
         assert event.get("request_id") == request_id, event
         if event["type"] == "text":
             answer += event.get("content", "")
@@ -48,7 +49,7 @@ def exchange(ws, prompt, request_id):
             answer += event.get("response", "")
             return {"status": event["type"], "reason": event.get("reason"),
                     "answer": answer.strip(), "tools": tools,
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 1)}
+                    "latency_ms": round((sent + elapsed) * 1000, 1)}
 
 
 def main(turns: int, report_path: Path):

@@ -59,6 +59,28 @@ def _paths(segment, existing):
         yield name
 
 
+def answer_format(message):
+    prose = _NAMED_FILE_RE.sub("", message)
+    if re.search(r"\bjson\b", prose, re.I):
+        return "json"
+    if re.search(r"\bpython\b", prose, re.I):
+        return "python"
+    return "text"
+
+
+def _file_instructions(message):
+    # Writing an example in chat is different from naming a destination.
+    message = re.sub(r"\b(?:write|écris|create|crée|generate|génère)\s+(?:an?|un|une|du|le|the)?\s*"
+                     r"(?=(?:json|example|exemple|code|function|fonction|script|python)\b(?!\.))",
+                     "give ", message, flags=re.I)
+    source = re.search(r"\b(?:from|using|based on|à partir de|d'après|selon|depuis|en utilisant)\s+", message, re.I)
+    if source and not _FILE_ACTION_RE.search(message[source.end():]):
+        message = message[:source.start()] + " read " + message[source.end():]
+    if not _FILE_ACTION_RE.search(message) and _NAMED_FILE_RE.search(message):
+        message = "read " + message
+    return message
+
+
 def _file_action_steps(message: str, writes=None, reads=None) -> list[str]:
     """Describe explicit file actions in user order without guessing missing paths."""
     message = re.sub(r"^corrige\b", "modifie", message, flags=re.I)
@@ -66,6 +88,7 @@ def _file_action_steps(message: str, writes=None, reads=None) -> list[str]:
     if destination:
         value, path = destination.groups()
         message = f"write {path} containing exactly {value}"
+    message = _file_instructions(message)
     actions = list(_FILE_ACTION_RE.finditer(message))
     steps: list[str] = []
     for index, action in enumerate(actions):
@@ -93,14 +116,16 @@ def _file_action_steps(message: str, writes=None, reads=None) -> list[str]:
 
 
 def _tool_schemas_for_request(message: str) -> list[dict]:
-    if _is_self_contained_code_request(message) or re.search(r"\b(?:example|exemple)\b.*\bjson\b", message, re.I):
+    if _is_self_contained_code_request(message):
         return []
     schemas = available_tool_schemas()
     if not _NAMED_FILE_RE.search(message) and not re.search(r"\w+\.[a-zA-Z]\w*\b", message):
         return schemas
     allowed = {"read_file", "list_files", "scan_project_structure", "request_input", "finish_task", "update_plan"}
-    if _FILE_MUTATION_RE.search(message) or re.match(r"corrige\b", message, re.I):
+    if _FILE_MUTATION_RE.search(_file_instructions(message)) or re.match(r"corrige\b", message, re.I):
         allowed.add("write_file")
+    elif _FILE_ACTION_RE.search(message) and not re.search(r"\b(list|liste|scan|structure)\b", message, re.I):
+        allowed = {"read_file", "request_input", "finish_task"}
     if _WEB_ACTION_RE.search(message):
         allowed.add("search_web")
     if _LINT_ACTION_RE.search(message):
@@ -112,4 +137,5 @@ def _tool_schemas_for_request(message: str) -> list[dict]:
 
 def _is_self_contained_code_request(message: str) -> bool:
     """A code answer in chat needs no project inspection or file mutation tools."""
-    return bool(_CODE_ANSWER_RE.search(message) and not _EXTERNAL_CONTEXT_RE.search(message))
+    return bool(_CODE_ANSWER_RE.search(message) and not _EXTERNAL_CONTEXT_RE.search(message)
+                and not re.search(r"\w+\.[a-zA-Z]\w*\b", message))

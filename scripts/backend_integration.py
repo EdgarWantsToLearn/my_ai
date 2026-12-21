@@ -50,8 +50,8 @@ def check_backend(temp: str) -> None:
             ws.send_json({"message": "What is 2 + 3? Reply with the number only.",
                           "request_id": "integration-check"})
             answer = ""
-            while True:
-                event = ws.receive_json()
+            from scripts.ws_probe import collect
+            for event, elapsed in collect(ws, ["integration-check"], barrier=True):
                 assert event.get("request_id") == "integration-check", event
                 if event["type"] == "tool":
                     raise RuntimeError("Unexpected tool for arithmetic")
